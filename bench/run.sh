@@ -49,7 +49,9 @@ run() {
 
 echo "| Server | req/s (32 conn) | p50 ms | p99 ms | req/s (1 conn) | p50 ms | ready ms | RSS idle MB | peak RSS MB | size |"
 echo "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
-run "Blood (blood-mcp)" 8101 "$(du -h "$out/blood-server" | cut -f1) binary" "$out/blood-server" --http 8101
+threads=$(nproc)
+run "Blood, $threads threads (blood-mcp)" 8101 "$(du -h "$out/blood-server" | cut -f1) binary" "$out/blood-server" --http 8101
+run "Blood, 1 thread (blood-mcp)" 8104 "$(du -h "$out/blood-server" | cut -f1) binary" env DEMO_THREADS=1 "$out/blood-server" --http 8104
 run "TypeScript SDK 2.6.0 (Node $(node -v))" 8102 "$(du -sh bench/ts/node_modules | cut -f1) node_modules" node bench/ts/server.mjs 8102
 run "Rust rmcp 3.17.0" 8103 "$(du -h bench/rust/target/release/bench-server | cut -f1) binary" bench/rust/target/release/bench-server 8103
 rm -rf "$out"
