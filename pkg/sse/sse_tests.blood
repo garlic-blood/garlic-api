@@ -1,0 +1,195 @@
+namespace plasma.sse
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Tick {
+    pub n: u64,
+}
+
+@derive(http.Api)
+@http.Api(prefix: "")
+pub service Ticks {
+    @http.get(path: "/ticks/{room}", kind: .Sse)
+    fn ticks(room: str) -> Stream<Tick> fails { http.Answered }
+
+    @http.get(path: "/plain")
+    fn plain() -> str
+}
+
+priv fn room(name: str) -> Stream<Tick> { Stream { topic: "room:$name" } }
+
+priv layer TicksLive: Ticks {
+    fn ticks(name: str) -> Stream<Tick> fails { http.Answered } {
+        if name == "closed" { fail http.Answered { answer: http.Response.status_problem(404) } }
+        room(name)
+    }
+    fn plain() -> str { "plain" }
+}
+
+/// Stops the test server once [[Stop.now]] is called.
+priv shareable service Stop {
+    fn now()
+    fn stopping() -> bool
+}
+
+priv layer Stop.Live: Stop {
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn now() { flag.store(true, std.sync.Ordering.Release) }
+    fn stopping() -> bool { flag.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer StopWhenAsked: http.Ticker needs { Stop } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if Stop.stopping() { http.TickAction.Stop } else { http.TickAction.Continue } }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port) }
+
+/// The server: [[Ticks]] behind [[Streams]], on `listener`, until [[Stop.now]].
+priv fn serve_ticks(listener: std.os.Fd) needs { EventLog, Stop, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        provide {
+            TicksLive, Ticks.Http.App, http.Exchange.FromApp, Streams(Ticks.Http.contract(), StreamOptions { retry_ms: 2_500 }),
+            http.SseHub.None, StopWhenAsked, http.WorkerLane.None, http.PipeLane.None,
+        } {
+            http.serve_exchange_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 100 })?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        _ => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "routes conflict"),
+    }
+}
+
+/// A client of one stream: a connection whose answer it reads as it arrives.
+priv struct Client {
+    fd: std.os.Fd,
+    got: std.bytes.Bytes,
+}
+
+/// Opens `path` on loopback `port`, with `headers` (each ending in CRLF).
+priv fn open(port: u16, path: str, headers: str) -> Client needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    let fd: std.os.Fd = loop {
+        match try std.sys.Net.connect(loopback(port), .None) {
+            .Ok(fd) => break fd,
+            .Err(e) => {
+                tries += 1
+                if tries >= 200 { fail e }
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+    }
+    let ready: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n$headers\r\n"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    Client { fd, got: std.bytes.Bytes.new() }
+}
+
+/// Everything `c` has received once it contains `needle`, or after two seconds.
+priv fn until(mut c: Client, needle: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let text: str = c.got.to_str() ?? ""
+        if text.contains(needle) || waited >= 2_000 { return text }
+        match try std.sys.Net.recv_upto(c.fd, mut c.got, 4096) {
+            .Ok(n) => if n == 0 { return c.got.to_str() ?? "" },
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+                waited += 5
+            },
+        }
+    }
+}
+
+priv fn close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, got: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What the clients saw, in order.
+@derive(Eq, Show)
+priv struct Seen {
+    replayed: str = "",
+    fresh: str = "",
+    live: str = "",
+    resumed: str = "",
+    other_room: str = "",
+    closed: str = "",
+}
+
+priv fn watch(port: u16) -> Seen needs { EventLog, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let seen: Seen = Seen {}
+    // Two events before anyone listens.
+    let _ = room("a").publish(Tick { n: 1 })
+    let _ = room("a").publish(Tick { n: 2 }, "tock")
+    let all: Client = open(port, "/ticks/a", "Last-Event-ID: 0\r\n")?
+    defer { close(move all) }
+    seen.replayed = until(mut all, "id: 2\n")
+    let fresh: Client = open(port, "/ticks/a", "")?
+    defer { close(move fresh) }
+    seen.fresh = until(mut fresh, "retry: 2500\n\n")
+    let b: Client = open(port, "/ticks/b", "")?
+    defer { close(move b) }
+    let _ = until(mut b, "retry")
+    let _ = room("a").publish(Tick { n: 3 })
+    seen.live = until(mut fresh, "id: 3\n")
+    let resumed: Client = open(port, "/ticks/a", "Last-Event-ID: 2\r\n")?
+    defer { close(move resumed) }
+    seen.resumed = until(mut resumed, "id: 3\n")
+    std.time.sleep(std.time.millis(50))
+    seen.other_room = until(mut b, "never")
+    let closed: Client = open(port, "/ticks/closed", "Connection: close\r\n")?
+    defer { close(move closed) }
+    seen.closed = until(mut closed, "\r\n\r\n")
+    seen
+}
+
+test "a stream replays after Last-Event-ID, then sends each new event with its id, name and retry" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, EventLog.Memory(EventLogOptions {}), Stop.Live } {
+        let listener: std.os.Fd = http.listen(0)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port: u16 = (try std.sys.Net.local_port(listener)).ok() ?? 0
+        let seen: Seen = scope {
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { serve_ticks(listener)? }
+            let client: std.tasks.Task<Seen, std.sys.IoError> = fork {
+                defer { Stop.now() }
+                watch(port)?
+            }
+            let watched: Result<Seen, std.sys.IoError> = std.tasks.Task.join(move client)
+            let served: Result<(), std.sys.IoError> = std.tasks.Task.join(move server)
+            if served is .Err(e) { fail e }
+            watched?
+        }
+        assert seen.replayed.contains("content-type: text/event-stream") || seen.replayed.contains("Content-Type: text/event-stream")
+        assert seen.replayed.contains("retry: 2500\n\nid: 1\ndata: {\"n\":1}\n\nevent: tock\nid: 2\ndata: {\"n\":2}\n\n")
+        // A new client gets only what comes after it connected.
+        assert seen.fresh.contains("retry: 2500") && !seen.fresh.contains("id: 1")
+        assert seen.live.contains("id: 3\ndata: {\"n\":3}\n\n")
+        // Resuming after 2 sends 3 and nothing before it.
+        assert seen.resumed.contains("id: 3\n") && !seen.resumed.contains("id: 2\n")
+        // Another stream's events stay on it.
+        assert !seen.other_room.contains("data:")
+        // A handler that refuses answers as usual, without a stream.
+        assert seen.closed.starts_with("HTTP/1.1 404") && !seen.closed.contains("event-stream")
+    }
+}
+
+test "the event log keeps the latest events of each stream, and forgets the stream written longest ago" {
+    provide { EventLog.Memory(EventLogOptions { keep: 2, max_topics: 2 }) } {
+        for n in 1u64..4 { let _ = room("a").publish(Tick { n }) }
+        assert EventLog.last_id("room:a") == 3
+        // Only the last two are kept, so a client resuming after 0 gets 2 and 3.
+        assert [e.id for e in EventLog.since("room:a", 0, 10)] == [2, 3]
+        assert [e.id for e in EventLog.since("room:a", 2, 10)] == [3]
+        assert EventLog.since("room:a", 0, 1).len() == 1
+        let _ = room("b").publish(Tick { n: 1 })
+        let _ = room("a").publish(Tick { n: 4 })
+        // A third stream pushes out b, written longest ago, not a.
+        let _ = room("c").publish(Tick { n: 1 })
+        assert EventLog.last_id("room:b") == 0
+        assert EventLog.last_id("room:a") == 4 && EventLog.last_id("room:c") == 1
+    }
+}

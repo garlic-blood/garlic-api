@@ -1,4 +1,4 @@
-/// OpenAPI 3.1 documents, after .NET's `AddOpenApi()` and `MapOpenApi()`.
+/// OpenAPI 3.2 documents, after .NET's `AddOpenApi()` and `MapOpenApi()`.
 ///
 /// [[document]] joins three things an app already has: the route contract `@derive(http.Api)`
 /// emits (paths, parameter locations, statuses, error types), the schemas
@@ -51,7 +51,7 @@ pub struct DocumentError {
     pub message: str,
 }
 
-/// The OpenAPI 3.1 document for `contract`, as JSON text. `schemas` are the texts
+/// The OpenAPI 3.2 document for `contract`, as JSON text. `schemas` are the texts
 /// `{T}.schemas()` returns for the services in the contract; routes without one, such as the
 /// MCP endpoint's, get no schemas. Fails when `options.authorization` names something the
 /// contract doesn't have, or a schema text isn't the deriver's.
@@ -71,7 +71,7 @@ pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options)
         }
     }
 
-    let out: str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${q(options.info.title)},\"version\":${q(options.info.version)}"
+    let out: str = "{\"openapi\":\"3.2.0\",\"info\":{\"title\":${q(options.info.title)},\"version\":${q(options.info.version)}"
     if !options.info.description.is_empty() { out.push(",\"description\":${q(options.info.description)}") }
     out.push("}")
     if !options.servers.is_empty() {
@@ -238,11 +238,18 @@ priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>) ->
         .None => if ep.status == 204 { "{\"description\":$reason}" } else { "{\"description\":$reason,\"content\":{\"application/json\":{\"schema\":{}}}}" },
         .Some(v) => {
             if v.is_null() || ep.status == 204 { return "{\"description\":$reason}" }
+            if field(v, "stream") is .Some(event) { return "{\"description\":$reason,\"content\":{\"text/event-stream\":{\"itemSchema\":${event_item(event.encode())}}}}" }
             let text: str = v.encode()
             let media: str = if text == "{\"type\":\"string\"}" { "text/plain" } else { "application/json" }
             "{\"description\":$reason,\"content\":{\"$media\":{\"schema\":$text}}}"
         },
     }
+}
+
+/// One Server-Sent Events item whose `data` is JSON matching `schema`, as OpenAPI 3.2
+/// describes `text/event-stream`.
+priv fn event_item(schema: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"data\":{\"type\":\"string\",\"contentMediaType\":\"application/json\",\"contentSchema\":$schema},\"event\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"retry\":{\"type\":\"integer\",\"minimum\":0}}}"
 }
 
 priv fn problem_response(status: u16, schema: str) -> str {

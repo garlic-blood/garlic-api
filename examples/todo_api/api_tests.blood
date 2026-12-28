@@ -24,7 +24,7 @@ priv fn problem_type(res: http.TestRes) -> str {
 test "public endpoints answer anonymous callers, everything else needs a token" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -58,6 +58,7 @@ GET     /api/admin/stats   admin (roles: admin)
 GET     /api/health        anonymous
 GET     /api/todos         authenticated
 POST    /api/todos         todos.write (scopes: todos:write)
+GET     /api/todos/events  authenticated
 DELETE  /api/todos/{id}    todos.write (scopes: todos:write)
 GET     /api/todos/{id}    authenticated
 ")?
@@ -66,7 +67,7 @@ GET     /api/todos/{id}    authenticated
 test "tokens that are forged, expired, or minted for another API are refused" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -101,7 +102,7 @@ test "tokens that are forged, expired, or minted for another API are refused" {
 test "policies give 403 to callers missing a scope or role" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -129,7 +130,7 @@ test "policies give 403 to callers missing a scope or role" {
 test "invalid bodies get a 400 validation problem listing every field" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -155,7 +156,7 @@ test "invalid bodies get a 400 validation problem listing every field" {
 test "typed results: 201 with Location, then 200, 404 and 204" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -188,7 +189,7 @@ test "typed results: 201 with Location, then 200, 404 and 204" {
 test "tokens without a subject are refused rather than sharing one owner" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -213,7 +214,7 @@ test "an API key and a token with the same subject don't share to-dos" {
         keys: [plasma.auth.ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "", scopes: ["todos:write"] } }],
     }
     // One store, reached by a token-authenticated app and a key-authenticated one.
-    provide { std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English } {
+    provide { std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}) } {
         provide {
             plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
@@ -240,7 +241,7 @@ test "an API key and a token with the same subject don't share to-dos" {
 test "every answer carries security headers, and CORS covers refusals" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -280,7 +281,7 @@ test "every answer carries security headers, and CORS covers refusals" {
 test "the OpenAPI document is public and shows what each route requires" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -298,6 +299,9 @@ test "the OpenAPI document is public and shows what each route requires" {
         // `fails` row is listed.
         assert paths.get("/api/todos")?.get("post")?.get("security")?.encode() == r##"[{"bearer":["todos:write"]}]"##
         assert (try paths.get("/api/todos/{id}")?.get("get")?.get("responses")?.get("404")).is_ok()
+        // The event stream describes its items with OpenAPI 3.2's itemSchema.
+        assert doc.get("openapi")?.encode() == "\"3.2.0\""
+        assert paths.get("/api/todos/events")?.get("get")?.get("responses")?.get("200")?.get("content")?.encode() == r##"{"text/event-stream":{"itemSchema":{"type":"object","properties":{"data":{"type":"string","contentMediaType":"application/json","contentSchema":{"$ref":"#/components/schemas/TodoEvent"}},"event":{"type":"string"},"id":{"type":"string"},"retry":{"type":"integer","minimum":0}}}}}"##
         // The derived validation rules are in the body's schema.
         assert doc.get("components")?.get("schemas")?.get("NewTodo")?.get("properties")?.get("title")?.encode() == r##"{"type":"string","minLength":1,"maxLength":100}"##
         assert srv.get("/api/todos").status == 401
@@ -314,7 +318,7 @@ test "the served stack: hosts, per-client and per-caller rate limits behind the 
     let proxy: plasma.harden.ForwardedOptions = forwarding()
     let limits: plasma.harden.RateLimitOptions = rate_limits()
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
@@ -361,7 +365,7 @@ test "with --https-redirect, requests the proxy got over plain http are sent to 
     let limits: plasma.harden.RateLimitOptions = rate_limits()
     let redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: true }
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
@@ -430,7 +434,7 @@ test "the store refuses new to-dos at its limits and keeps the old ones" {
 test "creating past the limit answers 409 and lists nothing new" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
@@ -451,7 +455,7 @@ test "creating past the limit answers 409 and lists nothing new" {
 test "each caller's list is cached until they write, and a current copy gets 304" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.cache.OutputCache(Todos.Http.contract(), output_cache()),
@@ -513,7 +517,7 @@ test "the served stack: request logs and metrics, health probes, compression and
     let registry: metrics.Registry = metrics.Registry.new()
     defer registry.close()
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),

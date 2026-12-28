@@ -3,7 +3,7 @@
 ///
 /// `http.Api` describes routes and parameter locations but not the shape of the types they carry.
 /// This deriver walks every type an operation takes or returns and writes its JSON Schema (2020-12,
-/// as OpenAPI 3.1 uses), matching what `std.Json` reads and writes: unit enum variants are
+/// as OpenAPI 3.1 and 3.2 use), matching what `std.Json` reads and writes: unit enum variants are
 /// strings, other variants are `{"Variant": {...}}`, and `Option` fields are `null` when empty.
 /// A field with a default isn't required.
 ///
@@ -18,7 +18,8 @@ namespace plasma.openapi
 ///     {"doc": "...", "components": {"Todo": {...}},
 ///      "operations": {"get": {"doc": "...", "params": {"id": {...}}, "result": {...}}}}
 ///
-/// `result` is `null` for an operation that answers with no content.
+/// `result` is `null` for an operation that answers with no content, and `{"stream": ...}` with
+/// the event's schema for one that returns a `plasma.sse.Stream`.
 @deriver(plasma.openapi.derive_schemas, outputs: ["fn {T}.schemas"])
 pub trait Schemas {}
 
@@ -75,7 +76,10 @@ priv fn result_of(s: std.meta.Schema, t: std.meta.Ty, mut comps: Components, at:
         .Unit => "null",
         .Named { def, args } => {
             let i: std.meta.DefInfo = std.meta.def_info(s, def)
-            if i.path == "http.With" && args.len() == 1 { result_of(s, args[0], mut comps, at)? } else { schema_of(s, t, mut comps, at, 0)? }
+            if i.path == "http.With" && args.len() == 1 { return result_of(s, args[0], mut comps, at)? }
+            // A stream's events, which `document` describes as `text/event-stream` items.
+            if i.path == "plasma.sse.Stream" && args.len() == 1 { return "{\"stream\":${schema_of(s, args[0], mut comps, at, 0)?}}" }
+            schema_of(s, t, mut comps, at, 0)?
         },
         _ => schema_of(s, t, mut comps, at, 0)?,
     }

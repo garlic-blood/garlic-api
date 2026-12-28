@@ -123,6 +123,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
             plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(forwarding()), plasma.harden.RateLimitStore.Memory(api.rate_limits),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
             plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
+            plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         } {
             std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
             if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
@@ -163,11 +164,13 @@ pub fn api_options(document: str, https_redirect: bool) -> plasma.stack.ApiOptio
         response_cache: response_caching(),
         openapi: document.clone(),
         request_log: request_log(),
+        // Open event streams send what's new on each tick.
+        serve: http.ServeOptions { tick_ms: .Some(50) },
     }
 }
 
 /// One thread of the server: the app's own layers, inside `plasma.stack`'s defaults.
-priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         provide {
             // One text line per request on stderr.
@@ -179,6 +182,8 @@ priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { T
             http.Exchange.FromApp,
             // Inside `Authorize`, so it only sees authorized requests, with their caller.
             plasma.cache.OutputCache(api.contract, output_cache()),
+            // Inside `Authorize` too, so a stream needs a signed-in caller.
+            plasma.sse.Streams(api.contract, plasma.sse.StreamOptions {}),
             http.SseHub.None,
             http.Ticker.None,
         } {

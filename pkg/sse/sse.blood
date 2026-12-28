@@ -1,0 +1,258 @@
+/// Typed Server-Sent Events results, after .NET's `TypedResults.ServerSentEvents<T>`.
+///
+/// An operation of a `@derive(http.Api)` service streams by declaring `kind: .Sse` and returning
+/// a [[Stream]] of its event type. The handler picks the stream, and [[Streams]], provided outside
+/// the app, answers with `text/event-stream`. Anything that publishes calls [[Stream.publish]] with
+/// a value of that type, so an event of the wrong type doesn't compile:
+///
+///     @http.get(path: "/todos/events", kind: .Sse)
+///     fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered }
+///
+///     todo_events(owner).publish(TodoEvent.Created { id }, "created")
+///
+/// Events go through an [[EventLog]], which every thread of a server shares. Each event gets the
+/// next id of its stream, so a client that reconnects with `Last-Event-ID` gets what it missed,
+/// as long as the log still keeps it. Each stream starts with a `retry` field, telling clients how
+/// long to wait before they reconnect. `plasma.openapi` describes a stream's events with OpenAPI
+/// 3.2's `itemSchema`.
+namespace plasma.sse
+
+/// A stream of `T` events, named by `topic`. Return it from a `kind: .Sse` operation to open the
+/// stream, and call [[Stream.publish]] on one with the same topic to send it an event. Give it a
+/// topic per audience, such as one per caller, so nobody receives someone else's events.
+@derive(std.Json, Eq, Show)
+pub struct Stream<T> {
+    pub topic: str,
+}
+
+/// Sends `data`, as `std.Json` encodes it, to everyone on stream `s`, named `event` (`""` for
+/// the default `message` event). Returns the event's id.
+pub fn Stream.publish<T: std.Json>(s: Stream<T>, data: T, event: str = "") -> u64 needs { EventLog } {
+    EventLog.append(s.topic, event, std.json.encode(data))
+}
+
+/// One event an [[EventLog]] keeps.
+@derive(Eq, Show)
+pub struct Logged {
+    /// Its id in its stream: one more than the event before it.
+    pub id: u64,
+    /// Its name, or `""` for the default `message` event.
+    pub event: str,
+    /// Its data, as JSON text.
+    pub data: str,
+}
+
+/// The recent events of every stream, shared by every thread of a server.
+pub shareable service EventLog {
+    /// Adds an event to stream `topic` and returns its id.
+    fn append(topic: str, event: str, data: str) -> u64
+    /// Up to `max` events of `topic` with ids after `after`, oldest first.
+    fn since(topic: str, after: u64, max: u64) -> Vec<Logged>
+    /// The id of the latest event of `topic`, or `0` when it has none.
+    fn last_id(topic: str) -> u64
+}
+
+/// How much an [[EventLog.Memory]] keeps.
+@derive(Copy, Eq, Show)
+pub struct EventLogOptions {
+    /// Events kept per stream, for clients that reconnect. Older ones are dropped.
+    pub keep: u64 = 256,
+    /// Streams kept. Past it, the stream written longest ago is forgotten.
+    pub max_topics: u64 = 10_000,
+}
+
+priv struct TopicLog {
+    topic: str,
+    next: u64 = 1,
+    events: Vec<Logged> = [],
+    /// When it was written last, as a count of appends to the whole log.
+    touched: u64 = 0,
+}
+
+priv struct Logs {
+    topics: Vec<TopicLog> = [],
+    by_topic: Map<str, u64> = Map.new(),
+    appends: u64 = 0,
+}
+
+/// Keeps events in memory.
+pub layer EventLog.Memory(options: EventLogOptions): EventLog {
+    let logs: std.sync.Mutex<Logs> = std.sync.Mutex.new(Logs {})
+
+    fn append(topic: str, event: str, data: str) -> u64 {
+        std.sync.Mutex.with<Logs, u64>(logs, |mut l: Logs| -> u64 { append_to(mut l, options, topic, event, data) })
+    }
+
+    fn since(topic: str, after: u64, max: u64) -> Vec<Logged> {
+        std.sync.Mutex.with<Logs, Vec<Logged>>(logs, |mut l: Logs| -> Vec<Logged> {
+            let out: Vec<Logged> = []
+            let .Some(i) = l.by_topic.lookup(topic) else { return out }
+            for e in l.topics[i].events {
+                if out.len() >= max { break }
+                if e.id > after { out.push(e.clone()) }
+            }
+            out
+        })
+    }
+
+    fn last_id(topic: str) -> u64 {
+        std.sync.Mutex.with<Logs, u64>(logs, |mut l: Logs| -> u64 {
+            if l.by_topic.lookup(topic) is .Some(i) { l.topics[i].next - 1 } else { 0 }
+        })
+    }
+}
+
+priv fn append_to(mut l: Logs, options: EventLogOptions, topic: str, event: str, data: str) -> u64 {
+    l.appends += 1
+    let i: u64 = match l.by_topic.lookup(topic) {
+        .Some(i) => i,
+        .None => {
+            if l.topics.len() >= std.num.max(options.max_topics, 1) { forget_oldest(mut l) }
+            l.by_topic.insert(topic.clone(), l.topics.len())
+            l.topics.push(TopicLog { topic: topic.clone() })
+            l.topics.len() - 1
+        },
+    }
+    let id: u64 = l.topics[i].next
+    l.topics[i].next += 1
+    l.topics[i].touched = l.appends
+    l.topics[i].events.push(Logged { id, event: event.clone(), data: data.clone() })
+    let keep: u64 = std.num.max(options.keep, 1)
+    if l.topics[i].events.len() > keep {
+        let drop: u64 = l.topics[i].events.len() - keep
+        l.topics[i].events = [e.clone() for e in l.topics[i].events[drop..]]
+    }
+    id
+}
+
+/// Forgets the stream written longest ago, and renumbers the index.
+priv fn forget_oldest(mut l: Logs) {
+    let oldest: u64 = 0
+    for i in 0..l.topics.len() {
+        if l.topics[i].touched < l.topics[oldest].touched { oldest = i }
+    }
+    let kept: Vec<TopicLog> = []
+    for i in 0..l.topics.len() {
+        if i != oldest { kept.push(l.topics[i].clone()) }
+    }
+    l.topics = kept
+    l.by_topic = Map.new()
+    for i in 0..l.topics.len() { l.by_topic.insert(l.topics[i].topic.clone(), i) }
+}
+
+/// How [[Streams]] sends streams.
+@derive(Copy, Eq, Show)
+pub struct StreamOptions {
+    /// The `retry` each stream starts with, in milliseconds: how long a client waits before it
+    /// reconnects. `0` sends none.
+    pub retry_ms: u64 = 3_000,
+    /// How often an idle stream gets a comment, so proxies don't close it. `0` sends none.
+    pub heartbeat_ms: u64 = 15_000,
+    /// The most events written to one stream at a time.
+    pub batch: u64 = 64,
+}
+
+/// One open stream.
+priv struct Open {
+    topic: str,
+    /// The id of the last event sent.
+    cursor: u64,
+    started: bool = false,
+    /// When it last wrote, in milliseconds on the monotonic clock.
+    wrote_ms: u64 = 0,
+}
+
+/// Marks the `http.FlightId`s of streams, so others' pulls pass through.
+priv const FLIGHT_TAG: u64 = 0x5353_4500_0000_0000
+
+/// Answers the `kind: .Sse` operations of `contract` with their streams: when such an
+/// operation's handler answers `200` with a [[Stream]], the client gets `text/event-stream` and
+/// every event published to that stream from then on. A `Last-Event-ID` header resumes after
+/// that event. Other answers, such as a `401` or `404`, go out as they are. Provide it outside the
+/// app's handlers and inside `plasma.authz.Authorize`, so streams are authorized like any route.
+///
+/// A stream sends what it has, then waits for the server's next turn, so serve with
+/// `http.ServeOptions.tick_ms` set to how soon an event must reach clients, such as
+/// `.Some(50)`.
+pub layer Streams(contract: http.ApiContract, options: StreamOptions): http.Exchange needs { http.Exchange, EventLog, std.sys.Clock } {
+    let routes: Vec<u32> = stream_routes(contract)
+    let open: std.sync.Mutex<Map<(u64, u64), Open>> = std.sync.Mutex.new(Map.new())
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        if !routes.contains(meta.route_id) { return out }
+        let found: Option<str> = match out {
+            .Reply(res) => if res.status == 200 { .Some(topic_of(res) ?? "") } else { .None },
+            _ => .None,
+        }
+        let .Some(topic) = found else { return out }
+        if topic.is_empty() { return http.Outcome.Reply(http.Response.status_problem(500)) }
+        let last: u64 = EventLog.last_id(topic)
+        let cursor: u64 = match req.header("Last-Event-ID") {
+            // An id past the latest comes from before a restart: everything kept is new to it.
+            .Some(sent) => match (try std.num.parse_u64(sent.trim())).ok() {
+                .Some(n) => if n > last { 0 } else { n },
+                .None => last,
+            },
+            .None => last,
+        }
+        let key: (u64, u64) = (meta.conn_id.raw(), meta.request_id)
+        std.sync.Mutex.with<Map<(u64, u64), Open>, ()>(open, |mut m: Map<(u64, u64), Open>| { m.insert(key, Open { topic: topic.clone(), cursor }) })
+        http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(FLIGHT_TAG) }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if flight.raw() != FLIGHT_TAG { return http.Exchange.pull(meta, flight, mut out) }
+        let key: (u64, u64) = (meta.conn_id.raw(), meta.request_id)
+        let found: Option<Open> = std.sync.Mutex.with<Map<(u64, u64), Open>, Option<Open>>(open, |mut m: Map<(u64, u64), Open>| -> Option<Open> {
+            if m.lookup(key) is .Some(o) { .Some(o.clone()) } else { .None }
+        })
+        let .Some(s) = found else { return http.PullStep.Done }
+        let now: u64 = std.sys.Clock.now() / 1_000_000
+        let wrote: bool = false
+        if !s.started {
+            if options.retry_ms > 0 { out.push_bytes(std.bytes.of_str("retry: ${options.retry_ms}\n\n")) }
+            s.started = true
+            wrote = true
+        }
+        for e in EventLog.since(s.topic, s.cursor, std.num.max(options.batch, 1)) {
+            http.write_sse_event(mut out, if e.event.is_empty() { .None } else { .Some(e.event.clone()) }, .Some("${e.id}"), e.data, .None)
+            s.cursor = e.id
+            wrote = true
+        }
+        if !wrote && options.heartbeat_ms > 0 && now >= s.wrote_ms + options.heartbeat_ms {
+            out.push_bytes(std.bytes.of_str(": keep-alive\n\n"))
+            wrote = true
+        }
+        if wrote { s.wrote_ms = now }
+        std.sync.Mutex.with<Map<(u64, u64), Open>, ()>(open, |mut m: Map<(u64, u64), Open>| { m.insert(key, s.clone()) })
+        if wrote { http.PullStep.More } else { http.PullStep.Wait }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let key: (u64, u64) = (meta.conn_id.raw(), meta.request_id)
+        std.sync.Mutex.with<Map<(u64, u64), Open>, ()>(open, |mut m: Map<(u64, u64), Open>| { let _ = m.remove(key) })
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}
+
+/// The topic of a [[Stream]] a handler answered with.
+priv fn topic_of(res: http.Response) -> Option<str> {
+    let c: std.json.Cursor = std.json.Cursor.new(res.body.as_bytes())
+    let topic: str = (try c.str_or("topic", "")).ok() ?? ""
+    if topic.is_empty() { .None } else { .Some(topic) }
+}
+
+/// The route ids of `contract`'s `kind: .Sse` endpoints, as the exchange below numbers them.
+priv fn stream_routes(contract: http.ApiContract) -> Vec<u32> needs { http.Exchange } {
+    let out: Vec<u32> = []
+    let compiled: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+    let .Ok(router) = compiled else { return out }
+    for e in contract.endpoints {
+        if !(e.route_kind is .Sse) { continue }
+        let hit: http.Hit = http.Hit { index: 0, params: [], query: "" }
+        if router.resolve(e.method, e.path, "", mut hit) is .Some { index } && router.route_pattern(index.to_u32()) == .Some(e.path[..]) { out.push(index.to_u32()) }
+    }
+    out
+}

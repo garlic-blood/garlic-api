@@ -37,7 +37,7 @@ priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
 
 /// One shard: the served stack, `plasma.stack.serve_api_on` with todo_api's options, around the
 /// shared store, authenticator, rate-limit counters and cache, tagged with the shard's number.
-priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let index: u64 = Fleet.join()
     let api: plasma.stack.ApiOptions = api_options("", false)
     api.serve = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }
@@ -49,6 +49,7 @@ priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation
             TodosApp,
             http.Exchange.FromApp,
             plasma.cache.OutputCache(api.contract, output_cache()),
+            plasma.sse.Streams(api.contract, plasma.sse.StreamOptions {}),
             ShardTag(index),
             http.SseHub.None,
             StopWhenAsked,
@@ -179,7 +180,7 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
     let limits: plasma.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English,
+        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
@@ -251,7 +252,7 @@ test "a request handled between another's head and its body doesn't take that ca
     let limits: plasma.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English,
+        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
@@ -295,7 +296,7 @@ test "the served stack refuses a bad rule on every shard and reports it once, be
     bad_redirect.https_redirect.https_port = 0
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English,
+        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
@@ -319,7 +320,7 @@ test "the served stack: probes need no token, and refusals carry security header
     let limits: plasma.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English,
+        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
@@ -356,5 +357,116 @@ test "the served stack: probes need no token, and refusals carry security header
         for a in answers {
             assert a.head.contains("x-content-type-options: nosniff\n") && a.head.contains("cache-control: no-store\n")
         }
+    }
+}
+
+/// A connection reading one event stream as it arrives.
+priv struct Watcher {
+    fd: std.os.Fd,
+    got: std.bytes.Bytes,
+}
+
+/// Opens the caller's event stream on loopback `port`, with `token` when it isn't empty.
+priv fn watch_events(port: u16, token: str) -> Watcher needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(loopback(port), .None)?
+    let auth: str = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
+    let ready: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str("GET /api/todos/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n$auth\r\n"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    Watcher { fd, got: std.bytes.Bytes.new() }
+}
+
+/// What `w` has received once it contains `needle`, or after two seconds.
+priv fn received(mut w: Watcher, needle: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let waited: u64 = 0
+    loop {
+        let text: str = w.got.to_str() ?? ""
+        if text.contains(needle) || waited >= 2_000 { return text }
+        match try std.sys.Net.recv_upto(w.fd, mut w.got, 4096) {
+            .Ok(n) => if n == 0 { return w.got.to_str() ?? "" },
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+                waited += 5
+            },
+        }
+    }
+}
+
+priv fn stop_watching(move w: Watcher) needs { std.sys.Net } {
+    let Watcher { fd, got: _ } = move w
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// What the event stream test saw.
+priv struct Streamed {
+    ada: str = "",
+    bob: str = "",
+    anonymous: str = "",
+}
+
+priv fn stream_todos(port: u16, ada: str, bob: str) -> Streamed needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    wait_ready(port)?
+    let out: Streamed = Streamed {}
+    let mine: Watcher = watch_events(port, ada)?
+    defer { stop_watching(move mine) }
+    let theirs: Watcher = watch_events(port, bob)?
+    defer { stop_watching(move theirs) }
+    let _ = received(mut mine, "retry:")
+    let _ = received(mut theirs, "retry:")
+    // Each write is a new connection, so it may land on any shard.
+    let created: Answer = post_todo(port, ada, "streamed")?
+    let id: str = std.text.split(std.text.split(created.body, "\"id\":")[1], ",")[0].clone()
+    let _ = call(port, "DELETE /api/todos/$id HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $ada\r\nConnection: close\r\n\r\n")?
+    out.ada = received(mut mine, "event: removed")
+    out.bob = received(mut theirs, "event: removed")
+    let nobody: Watcher = watch_events(port, "")?
+    defer { stop_watching(move nobody) }
+    out.anonymous = received(mut nobody, "\r\n\r\n")
+    out
+}
+
+test "the event stream sends the caller's changes from every shard, and only theirs" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        Fleet.Live,
+    } {
+        let probe: std.os.Fd = http.listen(0)?
+        let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port != 0
+        let ada: str = token("ada", [], ["todos:write"])?
+        let bob: str = token("bob", [], ["todos:write"])?
+        let seen: Streamed = scope {
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
+            let client: std.tasks.Task<Streamed, std.sys.IoError> = fork {
+                defer { Fleet.stop() }
+                stream_todos(port, ada, bob)?
+            }
+            let driven: Result<Streamed, std.sys.IoError> = std.tasks.Task.join(move client)
+            let served: Result<(), std.sys.IoError> = std.tasks.Task.join(move server)
+            if served is .Err(e) { fail e }
+            driven?
+        }
+        assert seen.ada.contains("text/event-stream") && seen.ada.contains("retry: 3000\n\n")
+        assert seen.ada.contains("event: created\nid: 1\ndata: {\"Created\":{\"todo\":{")
+        assert seen.ada.contains("\"title\":\"streamed\"")
+        assert seen.ada.contains("event: removed\nid: 2\ndata: {\"Removed\":{\"id\":")
+        // bob's stream is his own: none of ada's changes reach it.
+        assert seen.bob.contains("retry:") && !seen.bob.contains("data:")
+        // Without a token, Authorize answers before any stream opens.
+        assert seen.anonymous.starts_with("HTTP/1.1 401") && !seen.anonymous.contains("event-stream")
     }
 }

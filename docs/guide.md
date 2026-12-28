@@ -15,7 +15,8 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
 | `plasma.stack` | `serve_api_on` and `ApiOptions`: every default layer below in one fixed order, with secure defaults. |
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
-| `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
+| `plasma.openapi` | OpenAPI 3.2 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
+| `plasma.sse` | Typed Server-Sent Events results, an event log for `Last-Event-ID` resumption, and the `Streams` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 | `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
 
@@ -30,6 +31,7 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | `app.MapGet("/todos/{id}", ...)` | `@http.get(path: "/todos/{id}")` on an operation of a `@derive(http.Api)` service |
 | `MapGroup("/api")` | `@http.Api(prefix: "/api")`, or `@http.mount` for a nested API |
 | `TypedResults.Ok(todo)`, `Created(...)` | return `Todo`, or `http.With.created(todo).with_header("Location", ...)` |
+| `TypedResults.ServerSentEvents<T>(...)` | `kind: .Sse` on the route and return `plasma.sse.Stream<T>`; publish with `stream.publish(event)` |
 | `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
 | `AddProblemDetails()` | errors are `application/problem+json` by default |
 | `AddValidation()` and DataAnnotations | `@derive(plasma.validation.Validate)` on the input type, and `@derive(http.Api, plasma.validation.Validated)` with `{T}.Validated` provided in front of the handlers |
@@ -551,7 +553,37 @@ let document = plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()],
 
 - `Options.types` replaces a derived schema with a richer one, such as `NewTodo.json_schema()` from `@derive(plasma.validation.Validate)`, so the document shows the validation rules.
 
-The document passes Redocly's OpenAPI 3.1 validation. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
+The document is OpenAPI 3.2, and passes Redocly's validation of it. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
+
+## Event streams
+
+An operation streams Server-Sent Events by declaring `kind: .Sse` and returning a `plasma.sse.Stream<T>`, where `T` is the event type. The handler picks the stream, such as one per caller, and anything that changes publishes to it. Both go through one function, so the topic and the event type can't drift apart, and publishing a value of another type doesn't compile:
+
+```rust
+@derive(std.Json, Eq, Show)
+pub enum TodoEvent {
+    Created { todo: Todo },
+    Removed { id: u64 },
+}
+
+pub fn todo_events(owner: str) -> plasma.sse.Stream<TodoEvent> { plasma.sse.Stream { topic: "todos:$owner" } }
+
+// In the service:
+@http.get(path: "/todos/events", kind: .Sse)
+fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered }
+
+// In the handlers:
+fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered } { todo_events(plasma.auth.CurrentUser.get()?.id()) }
+let _ = todo_events(me.id()).publish(TodoEvent.Created { todo: todo.clone() }, "created")
+```
+
+`plasma.sse.Streams(contract, plasma.sse.StreamOptions {})` turns a stream operation's `200` into `text/event-stream`. Provide it outside the app's handlers and inside `Authorize`, so a stream is authorized like any other route, and a refusal such as a `401` goes out as a plain answer. Events are `std.Json` text, one `data` line each, named by `publish`'s second argument. Each stream starts with `retry: 3000` (`retry_ms`), and gets a `: keep-alive` comment after 15 idle seconds (`heartbeat_ms`).
+
+Events go through a `plasma.sse.EventLog`, provided once around `plasma.host.serve_parallel` with `plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {})`. Every thread reads the same log, so an event published while handling a request on one thread reaches streams open on all of them. The log numbers each stream's events from 1 and sends the number as the event's `id`. A client that reconnects with `Last-Event-ID` gets the events after it, from the last 256 it keeps per stream (`keep`). A stream sends what's new, then waits for the server's next turn, so serve with `http.ServeOptions.tick_ms` set to how soon events must arrive. The to-do example uses `.Some(50)`.
+
+`plasma.openapi` describes a stream's events with OpenAPI 3.2's `itemSchema`: each item has `data`, JSON with the event type's schema as its `contentSchema`, and `event`, `id` and `retry`. Blood's `@derive(http.Api)` records only the route's kind, so `@derive(plasma.openapi.Schemas)` reads the event type from the `plasma.sse.Stream<T>` the operation returns.
+
+Streams don't use `http.SseHub`. Its frames have no `retry` field, and each hub belongs to one thread, so the stream writes its own frames as a pulled body instead. The MCP endpoint keeps its own SSE handling: its listen streams carry JSON-RPC messages for one connection rather than typed events for an audience, and it already fans out across threads with `mcp.http.Relay`. A stream of `mcp` notifications could use `plasma.sse` later, which would also give it `Last-Event-ID` resumption.
 
 ## Web pages
 
@@ -649,4 +681,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Multiple authentication schemes on one API, Server-Sent Events results, API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+Multiple authentication schemes on one API, API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

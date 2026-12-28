@@ -29,6 +29,17 @@ pub struct NewTodo {
     pub link: str = "",
 }
 
+/// A change to the caller's to-dos, as [[Todos.events]] streams it.
+@derive(std.Json, Eq, Show)
+pub enum TodoEvent {
+    Created { todo: Todo },
+    Removed { id: u64 },
+}
+
+/// The stream of `owner`'s changes. Opening it and publishing to it go through this one
+/// function, so both use the same topic and event type.
+pub fn todo_events(owner: str) -> plasma.sse.Stream<TodoEvent> { plasma.sse.Stream { topic: "todos:$owner" } }
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct Stats {
     pub todos: u64,
@@ -67,6 +78,11 @@ pub service Todos {
     /// The caller's to-dos.
     @http.get(path: "/todos")
     fn list() -> Vec<Todo> fails { http.Answered }
+
+    /// The caller's to-dos as they change: a `created` event with each new to-do and a `removed`
+    /// event with each deleted one's id. Send `Last-Event-ID` to resume after a disconnect.
+    @http.get(path: "/todos/events", kind: .Sse)
+    fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered }
 
     /// One of the caller's to-dos.
     @http.get(path: "/todos/{id}")
@@ -247,8 +263,10 @@ pub layer TodoStore.Memory: TodoStore {
 
 /// The handlers. Each one that needs the caller takes it as `me`. Writes drop what the cache
 /// keeps for the caller: their list, tagged `todos:` and their id by [[output_cache]].
-pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.cache.HybridCache, plasma.observe.HttpMetrics } {
+pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog } {
     fn health() -> str { "ok" }
+
+    fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered } { todo_events(plasma.auth.CurrentUser.get()?.id()) }
 
     fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(plasma.auth.CurrentUser.get()?.id()) }
 
@@ -265,6 +283,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.ca
         let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
         let .Some(todo) = TodoStore.add(me.id(), input.title.trim(), input.tags) else { fail plasma.results.Conflict {} }
         plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
+        let _ = todo_events(me.id()).publish(TodoEvent.Created { todo: todo.clone() }, "created")
         http.With.created(todo.clone()).with_header("Location", "/api/todos/${todo.id}")
     }
 
@@ -274,6 +293,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.ca
         if t.owner != me.id() { fail plasma.results.NotFound {} }
         let _ = TodoStore.remove(id)
         plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
+        let _ = todo_events(me.id()).publish(TodoEvent.Removed { id }, "removed")
     }
 
     fn stats() -> Stats { Stats { todos: TodoStore.count() } }
@@ -286,7 +306,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.ca
 /// the way Effect's security middleware `provides: CurrentUser`, and with `Todos.Validated` in
 /// front of it, so every body is validated before its handler runs. The store outlives requests
 /// because it's provided outside.
-pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages, plasma.cache.HybridCache, plasma.observe.HttpMetrics } {
+pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Todos.Http.Routes.register(mut b, 0)?
     }
