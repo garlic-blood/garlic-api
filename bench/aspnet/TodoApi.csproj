@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The to-do API of examples/todo_api on ASP.NET Core minimal APIs, set up the way
+       aspnet/Benchmarks' TodosApi is (slim builder, no logging, source-generated JSON, AOT-ready),
+       with an in-memory store instead of Postgres. `dotnet publish` gives the JIT build;
+       `dotnet publish -p:PublishAot=true` gives Native AOT. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InterceptorsNamespaces>$(InterceptorsNamespaces);Microsoft.AspNetCore.Http.Validation.Generated</InterceptorsNamespaces>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="11.0.*" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.*" />
+  </ItemGroup>
+
+</Project>

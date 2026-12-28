@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The ASP.NET Core minimal API counterpart of examples/bench_server: HttpArena's baseline and
+       json routes as its aspnet-minimal entry writes them, and the-benchmarker's v2 routes.
+       `dotnet publish` gives the JIT build; `dotnet publish -p:PublishAot=true` gives Native AOT. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+</Project>

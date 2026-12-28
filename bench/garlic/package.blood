@@ -1,0 +1,19 @@
+/// examples/todo_api built for benchmarks. Not a workspace member: bench/run.sh copies the
+/// workspace to a temporary directory, adds this package there, and builds it.
+Package {
+    name: "plasma_bench"
+    version: "0.1.0"
+    entry: "plasma_bench.main"
+    deps: [
+        Dep { name: "todo_api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.core" }
+        Dep { name: "plasma.validation", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.authz", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.openapi", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.harden", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jwt", source: .Blood }
+    ]
+}

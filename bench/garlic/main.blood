@@ -1,0 +1,239 @@
+/// examples/todo_api for benchmarks: its API, handlers, policies and middleware as they are, with
+/// three changes. [[TodoStore.Counter]] numbers to-dos from a counter, because the example's store
+/// scans every to-do on each `POST` to find the next id, and a load test would measure that
+/// scan. The HybridCache stores nothing and the output cache is left out, as bench/aspnet
+/// caches nothing. `serve-anonymous` drops authentication and authorization and hands every handler the
+/// same caller, to show what they cost per request.
+///
+///     plasma-bench serve PORT             # as examples/todo_api serves
+///     plasma-bench serve-anonymous PORT   # no Authorization header needed
+///     plasma-bench token SUBJECT [--role ROLE]... [--scope SCOPE]...
+namespace plasma_bench
+
+/// To-dos in memory under a lock, numbered from a counter. It forgets every to-do once it holds
+/// [[CAPACITY]], so memory under a long `POST` load doesn't measure stored to-dos. Otherwise
+/// TodoStore.Memory.
+pub layer TodoStore.Counter: todo_api.TodoStore {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf { next: 1, todos: [] })
+
+    fn add(owner: str, title: str, tags: Vec<str>) -> Option<todo_api.Todo> {
+        std.sync.Mutex.with<Shelf, Option<todo_api.Todo>>(shelf, |mut s: Shelf| -> Option<todo_api.Todo> {
+            let todo: todo_api.Todo = todo_api.Todo { id: s.next, title: title.clone(), tags: tags.clone(), owner: owner.clone() }
+            s.next += 1
+            if s.todos.len() >= CAPACITY { s.todos.clear() }
+            s.todos.push(todo.clone())
+            .Some(todo)
+        })
+    }
+
+    fn list(owner: str) -> Vec<todo_api.Todo> {
+        std.sync.Mutex.with<Shelf, Vec<todo_api.Todo>>(shelf, |mut s: Shelf| -> Vec<todo_api.Todo> {
+            let out: Vec<todo_api.Todo> = []
+            for t in s.todos {
+                if t.owner == owner { out.push(t.clone()) }
+            }
+            out
+        })
+    }
+
+    fn find(id: u64) -> Option<todo_api.Todo> {
+        std.sync.Mutex.with<Shelf, Option<todo_api.Todo>>(shelf, |mut s: Shelf| -> Option<todo_api.Todo> {
+            for t in s.todos {
+                if t.id == id { return .Some(t.clone()) }
+            }
+            .None
+        })
+    }
+
+    fn remove(id: u64) -> bool {
+        std.sync.Mutex.with<Shelf, bool>(shelf, |mut s: Shelf| -> bool {
+            let before: u64 = s.todos.len()
+            s.todos.retain(|t: todo_api.Todo| -> bool { t.id != id })
+            s.todos.len() != before
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Mutex.with<Shelf, u64>(shelf, |mut s: Shelf| -> u64 { s.todos.len() })
+    }
+}
+
+/// How many to-dos [[TodoStore.Counter]] keeps. bench/aspnet keeps as many.
+pub const CAPACITY: u64 = 10_000
+
+priv struct Shelf {
+    next: u64,
+    todos: Vec<todo_api.Todo>,
+}
+
+/// todo_api.TodosApp without authentication: every request runs as `ada` with the
+/// `todos:write` scope.
+pub layer AnonymousApp: http.App needs { todo_api.TodoStore, plasma.validation.Messages, plasma.cache.HybridCache } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = todo_api.Todos.Http.Routes.register(mut b, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let caller: plasma.core.Principal = plasma.core.Principal { subject: "ada", scheme: "Bearer", issuer: todo_api.ISSUER, scopes: ["todos:write"] }
+        provide { plasma.auth.CurrentUser.Of(.Some(caller)), todo_api.TodosLive, todo_api.Todos.Http.App } { http.App.handle(mut req) }
+    }
+}
+
+priv const USAGE: str = "usage: plasma-bench serve PORT | plasma-bench serve-anonymous PORT | plasma-bench token SUBJECT [--role ROLE]... [--scope SCOPE]..."
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let .Some(secret) = std.sys.Env.var("TODO_API_JWT_SECRET") else {
+        std.sys.Stdio.eprintln("plasma-bench: set TODO_API_JWT_SECRET to at least 32 random bytes")
+        return 2
+    }
+    if args.len() >= 2 && args[0] == "token" {
+        let roles: Vec<str> = []
+        let scopes: Vec<str> = []
+        let i: u64 = 2
+        while i + 1 < args.len() {
+            if args[i] == "--role" { roles.push(args[i + 1].clone()) } else if args[i] == "--scope" { scopes.push(args[i + 1].clone()) } else { break }
+            i += 2
+        }
+        if i != args.len() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let minted: Result<str, jwt.Error> = try todo_api.dev_token(std.bytes.of_str(secret), args[1], roles, scopes, now)
+        match minted {
+            .Ok(token) => {
+                let wrote: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("$token\n"))
+                return if wrote.is_ok() { 0 } else { 1 }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("plasma-bench: ${std.text.show(e)}")
+                return 1
+            },
+        }
+    }
+    if args.len() != 2 || !(args[0] == "serve" || args[0] == "serve-anonymous") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let verifying: Result<jwt.VerifyingKey, jwt.Error> = try jwt.VerifyingKey.hs256(std.bytes.of_str(secret))
+    let .Ok(key) = verifying else {
+        std.sys.Stdio.eprintln("plasma-bench: TODO_API_JWT_SECRET must be at least 32 bytes")
+        return 2
+    }
+    let wanted: Option<u64> = match std.sys.Env.var("PLASMA_THREADS") {
+        .Some(n) => try std.num.parse_u64(n),
+        .None => .Some(1),
+    }
+    let threads: u64 = wanted ?? 0
+    let parsed: Option<u64> = try std.num.parse_u64(args[1])
+    let .Some(port) = parsed else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if threads == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("plasma-bench: PLASMA_THREADS and PORT must be positive numbers")
+        return 2
+    }
+    let anonymous: bool = args[0] == "serve-anonymous"
+    let served: Result<(), str> = try {
+        // A HybridCache that stores nothing: bench/aspnet caches nothing.
+        let caching: plasma.cache.HybridCacheOptions = plasma.cache.HybridCacheOptions { max_value_bytes: 0 }
+        provide {
+            std.tasks.PoolTasks, TodoStore.Counter, plasma.auth.Authenticator.JwtBearer(move key, todo_api.bearer_options()),
+            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(caching),
+        } {
+            if threads == 1 {
+                // As examples/todo_api serves: one thread.
+                let listener: std.os.Fd = http.listen_on(http.LOOPBACK, port.to_u16())?
+                defer { std.sys.Net.close_quiet(move listener) }
+                serve_on(listener, anonymous)?
+            } else {
+                // As mcp.http.serve_parallel serves: a SO_REUSEPORT listener per thread.
+                scope {
+                    let shards: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+                    for _ in 0..threads {
+                        shards.push_linear(fork {
+                            let listener: std.os.Fd = http.listen_reuseport(port.to_u16())?
+                            defer { std.sys.Net.close_quiet(move listener) }
+                            try {
+                                serve_on(listener, anonymous)?
+                            } catch {
+                                std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+                                plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+                                plasma.openapi.DocumentError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+                                _ => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "the API's routes conflict"),
+                            }
+                        })
+                    }
+                    let failed: Option<std.sys.IoError> = .None
+                    for t in move shards {
+                        match std.tasks.Task.join(move t) {
+                            .Ok(_) => (),
+                            .Err(e) => if failed.is_none() { failed = .Some(e) },
+                        }
+                    }
+                    if failed is .Some(e) { fail e.clone() }
+                }
+            }
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        plasma.authz.ConfigError { message } => .Err(message),
+        plasma.openapi.DocumentError { message } => .Err(message),
+        plasma.cache.ConfigError { message } => .Err(message),
+        // Only `http.RouteConflict` is left.
+        _ => .Err("the API's routes conflict"),
+    }
+    if served is .Err(message) {
+        std.sys.Stdio.eprintln("plasma-bench: $message")
+        return 1
+    }
+    0
+}
+
+/// Serves the to-do API on `listener` until the process stops: as examples/todo_api does, or
+/// without authentication and authorization when `anonymous`.
+fn serve_on(listener: std.os.Fd, anonymous: bool) needs { todo_api.TodoStore, plasma.auth.Authenticator, plasma.cache.HybridCache, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, plasma.authz.ConfigError, plasma.openapi.DocumentError } {
+    let contract: http.ApiContract = todo_api.Todos.Http.contract()
+    let rules: plasma.authz.AuthorizationOptions = todo_api.authorization()
+    let origins: http.CorsConfig = todo_api.cors()
+    let headers: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {}
+    let document: str = todo_api.openapi()?
+    if anonymous {
+        provide {
+            plasma.validation.Messages.English,
+            AnonymousApp,
+            http.Exchange.FromApp,
+            plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
+            plasma.harden.Cors(origins),
+            plasma.harden.SecurityHeaders(headers),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            http.Ticker.None,
+        } {
+            http.serve_exchange_on(listener, http.ServeOptions {})?
+        }
+    } else {
+        provide {
+            plasma.validation.Messages.English,
+            // Authorize authenticates once and leaves the caller here for TodosApp.
+            plasma.authz.Caller.Slot,
+            todo_api.TodosApp,
+            http.Exchange.FromApp,
+            plasma.authz.Authorize(contract, rules),
+            plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
+            plasma.harden.Cors(origins),
+            plasma.harden.SecurityHeaders(headers),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            http.Ticker.None,
+        } {
+            http.serve_exchange_on(listener, http.ServeOptions {})?
+        }
+    }
+}
+
