@@ -18,7 +18,9 @@ pub struct Principal {
     pub roles: Vec<str> = [],
     pub scopes: Vec<str> = [],
     /// Other claims, by name. A claim with several values appears once per value. A string is
-    /// its text; any other value is its JSON text, such as `true`, `42` or `{"a":1}`.
+    /// its text; any other value is its JSON text, such as `true`, `42` or `{"a":1}`. JWT
+    /// schemes leave out `iss` and `sub`, which are `issuer` and `subject`, and `aud`, `exp`,
+    /// `nbf` and `iat`, which they already checked.
     pub claims: Vec<(str, str)> = [],
 }
 

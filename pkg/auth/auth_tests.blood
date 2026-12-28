@@ -42,13 +42,13 @@ test "a token without a subject is refused instead of becoming the empty subject
     }
 }
 
-test "the principal carries its issuer, and non-string claims keep their JSON text" {
+test "the principal carries its issuer, keeps jti, drops the claims it already checked, and keeps JSON text" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "https://login.example.com", audience: "aud" }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
-        let payload: str = r#"{"iss":"https://login.example.com","aud":"aud","sub":"ada","exp":60,"roles":["admin"],"email_verified":true,"tenant_id":42,"ratio":1.5,"address":{"country":"NZ"},"groups":["a",7,null],"nothing":null}"#
+        let payload: str = r#"{"iss":"https://login.example.com","aud":"aud","sub":"ada","exp":60,"nbf":0,"iat":0,"jti":"t-1","roles":["admin"],"email_verified":true,"tenant_id":42,"ratio":1.5,"address":{"country":"NZ"},"groups":["a",7,null],"nothing":null}"#
         let me = srv.call(http.TestReq.get("/me").bearer(hs256(payload, .Some("at+jwt"))?))
-        assert me.body_text()? == r#"["Bearer","https://login.example.com","ada"] roles=admin scopes= iss=https://login.example.com,aud=aud,sub=ada,exp=60,email_verified=true,tenant_id=42,ratio=1.5,address={"country":"NZ"},groups=a,groups=7"#
+        assert me.body_text()? == r#"["Bearer","https://login.example.com","ada"] roles=admin scopes= jti=t-1,email_verified=true,tenant_id=42,ratio=1.5,address={"country":"NZ"},groups=a,groups=7"#
     }
 }
 
@@ -117,7 +117,7 @@ test "JwtBearerKeys accepts PyJWT's RSA, PSS, ECDSA and EdDSA access tokens and 
         for token in [RS256_TOKEN, RS384_TOKEN, PS256_TOKEN, PS384_TOKEN, ES256_TOKEN, ES384_TOKEN, EDDSA_TOKEN] {
             let me = srv.call(http.TestReq.get("/me").bearer(token))
             assert me.status == 200
-            assert me.body_text()? == r#"["Bearer","https://login.example.com","ada"] roles= scopes=todos:read,todos:write iss=https://login.example.com,aud=api://todo,sub=ada,iat=0,exp=4102444800,email_verified=true,tenant_id=42,ratio=1.5,address={"country":"NZ"},groups=a,groups=7"#
+            assert me.body_text()? == r#"["Bearer","https://login.example.com","ada"] roles= scopes=todos:read,todos:write email_verified=true,tenant_id=42,ratio=1.5,address={"country":"NZ"},groups=a,groups=7"#
         }
         for token in [ID_TOKEN, NO_SUB_TOKEN, EMPTY_SUB_TOKEN, FORGED_TOKEN, CONFUSED_ALG_TOKEN, CONFUSED_HASH_TOKEN, ROTATED_TOKEN, WRONG_AUD_TOKEN] {
             let res = srv.call(http.TestReq.get("/me").bearer(token))

@@ -274,8 +274,8 @@ test "a bearer token's roles, scopes and other claims become the principal" {
         let srv: http.TestServer = http.TestServer.new()?
         let me = srv.call(http.TestReq.get("/v1/me").bearer(t))
         // Other claims land in `claims`, one entry per value: strings as their text, numbers as
-        // their JSON text.
-        assert me.body_text()? == "Bearer:ada:admin,editor:read,write:iss=iss,aud=other,aud=aud,sub=ada,exp=60,tenant=acme,groups=g1,groups=g2,n=3"
+        // their JSON text. The registered ones the token was checked against don't.
+        assert me.body_text()? == "Bearer:ada:admin,editor:read,write:tenant=acme,groups=g1,groups=g2,n=3"
         assert srv.call(http.TestReq.get("/v1/admin/users").bearer(t)).status == 200
 
         // A single-string role claim works too, and other schemes are left alone.

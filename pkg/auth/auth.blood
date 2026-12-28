@@ -199,6 +199,7 @@ priv fn add_claims(mut p: plasma.core.Principal, payload: str, options: JwtBeare
     loop {
         let .Some(f) = root.next_field()? else { break }
         let name: str = f.key_str()?
+        if is_registered(name) { continue }
         let values: Vec<str> = claim_values(f.value)?
         if name == options.role_claim {
             for v in values { p.roles.push(v.clone()) }
@@ -212,6 +213,13 @@ priv fn add_claims(mut p: plasma.core.Principal, payload: str, options: JwtBeare
             for v in values { p.claims.push((name.clone(), v.clone())) }
         }
     }
+}
+
+/// Whether `name` is a registered claim the principal doesn't keep: `iss` and `sub` have their
+/// own fields, and `aud`, `exp`, `nbf` and `iat` were checked when the token was. `jti` stays, as
+/// the one claim that names the token itself, for logs and revocation lists.
+priv fn is_registered(name: str) -> bool {
+    name == "iss" || name == "sub" || name == "aud" || name == "exp" || name == "nbf" || name == "iat"
 }
 
 /// A claim's values: a string's text, an array's items one by one, and any other value as its
