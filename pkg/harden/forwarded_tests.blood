@@ -1,7 +1,7 @@
 namespace plasma.harden
 
 @derive(http.Api)
-@http.api(prefix: "/v1")
+@http.Api(prefix: "/v1")
 pub service EdgeTest {
     @http.get(path: "/ping", public: true)
     fn ping() -> str
@@ -32,7 +32,7 @@ priv fn whoami(srv: http.TestServer, req: http.TestReq) -> str needs { http.Exch
 
 test "a client at an untrusted address can't spoof X-Forwarded-For, -Proto or -Host" {
     let options: ForwardedOptions = ForwardedOptions { trusted_proxies: ["10.0.0.0/8"], forward_host: true }
-    provide { Peer.Fixed("203.0.113.7", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("203.0.113.7", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let spoofed: http.TestReq = http.TestReq.get("/v1/whoami").host("api.example.com")
             .header("X-Forwarded-For", "10.0.0.9")
@@ -46,7 +46,7 @@ test "a client at an untrusted address can't spoof X-Forwarded-For, -Proto or -H
 
 test "behind a trusted proxy the client is the address it appended, not what the client claimed" {
     let options: ForwardedOptions = behind_proxies(1)
-    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         // The client sent "1.2.3.4"; the proxy appended the address it saw.
         let req: http.TestReq = http.TestReq.get("/v1/whoami").host("api.example.com")
@@ -75,7 +75,7 @@ test "behind a trusted proxy the client is the address it appended, not what the
 
 test "forward_limit steps back only through trusted proxies" {
     let two: ForwardedOptions = behind_proxies(2)
-    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(two), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(two), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         // Two proxies: the inner one (10.0.0.7) forwarded for the client 198.51.100.9.
         let chain: http.TestReq = http.TestReq.get("/v1/whoami").host("a.example").header("X-Forwarded-For", "198.51.100.9, 10.0.0.7")
@@ -88,7 +88,7 @@ test "forward_limit steps back only through trusted proxies" {
         assert whoami(srv, v6) == "198.51.100.9|http|a.example"
     }
     let one: ForwardedOptions = behind_proxies(1)
-    provide { Peer.Fixed("::ffff:10.1.2.3", false), ClientInfo.Forwarded(one), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("::ffff:10.1.2.3", false), ClientInfo.Forwarded(one), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let chain: http.TestReq = http.TestReq.get("/v1/whoami").host("a.example").header("X-Forwarded-For", "198.51.100.9, 10.0.0.7")
         assert whoami(srv, chain) == "10.0.0.7|http|a.example"
@@ -97,7 +97,7 @@ test "forward_limit steps back only through trusted proxies" {
 
 test "RFC 7239 Forwarded is read only when configured, with quoted IPv6 and host" {
     let options: ForwardedOptions = ForwardedOptions { header: .Forwarded, trusted_proxies: ["10.0.0.0/8"], forward_host: true }
-    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let req: http.TestReq = http.TestReq.get("/v1/whoami").host("internal:8080")
             .header("Forwarded", "for=1.2.3.4;proto=http, For=\"[2001:db8:cafe::17]:4711\";Proto=https;host=API.Example.com;by=10.1.2.3")
@@ -110,12 +110,12 @@ test "RFC 7239 Forwarded is read only when configured, with quoted IPv6 and host
 }
 
 test "ClientInfo.Direct ignores forwarded headers, and a TLS peer is https" {
-    provide { Peer.Fixed("10.1.2.3", true), ClientInfo.Direct, EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Fixed("10.1.2.3", true), ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let req: http.TestReq = http.TestReq.get("/v1/whoami").host("A.example").header("X-Forwarded-For", "1.2.3.4").header("X-Forwarded-Proto", "http")
         assert whoami(srv, req) == "10.1.2.3|https|a.example"
     }
-    provide { Peer.Unknown, ClientInfo.Direct, EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } {
+    provide { Peer.Unknown, ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         assert whoami(srv, http.TestReq.get("/v1/whoami").host("a.example")) == "|http|a.example"
     }
@@ -125,7 +125,7 @@ test "trusted proxies that aren't addresses or networks refuse to start" {
     for spec in ["10.0.0.0/33", "nope", "10.0.0.0/", "fd00::/129", "10.0.0.1:80"] {
         let options: ForwardedOptions = ForwardedOptions { trusted_proxies: [spec.clone()] }
         let started: Result<str, ConfigError> = try {
-            provide { Peer.Unknown, ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.App, http.Exchange.FromApp } { "started" }
+            provide { Peer.Unknown, ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp } { "started" }
         }
         assert started.is_err()
     }

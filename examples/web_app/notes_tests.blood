@@ -1,0 +1,55 @@
+namespace web_app
+
+priv const ORIGIN: str = "https://notes.example"
+
+priv fn post_note(text: str, site: str, origin: str) -> http.TestReq {
+    http.TestReq.post("/notes")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", site)
+        .header("Origin", origin)
+        .body_text("text=$text")
+}
+
+test "the home page renders the form and the counter island the browser resumes" {
+    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res: http.TestRes = srv.get("/")
+        assert res.status == 200 && res.content_type() == .Some("text/html; charset=utf-8")
+        let body: str = res.body_text()?
+        assert body.contains("<form method=\"post\" action=\"/notes\">") && body.contains("No notes yet.")
+        // The island's own draw rendered it, with the markers bw_resume adopts.
+        assert body.contains("data-bw-src=\"/assets/counter.wasm\"") && body.contains("aria-label=\"Increment\"")
+        assert body.contains("<output data-b=\"4\" aria-live=\"polite\"><!--b:5-->0</output>")
+        assert body.contains("<script type=\"module\" src=\"/assets/blood-dom.js\"></script>")
+    }
+}
+
+test "a note posted from the site is stored, escaped on the page and listed by the API" {
+    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let posted: http.TestRes = srv.call(post_note("Buy+%3Cb%3Emilk%3C%2Fb%3E", "same-origin", ORIGIN))
+        assert posted.status == 303 && posted.header("Location") == .Some("/")
+        assert srv.get("/").body_text()?.contains("<li>Buy &lt;b&gt;milk&lt;/b&gt;</li>")
+        let notes: Vec<Note> = srv.get("/api/notes").json<Vec<Note>>()?
+        assert notes == [Note { id: 1, text: "Buy <b>milk</b>" }]
+    }
+}
+
+test "posts from another site are refused and invalid notes show the page again with the error" {
+    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(post_note("spam", "cross-site", "https://evil.example")).status == 403
+        assert srv.call(post_note("spam", "same-origin", "https://evil.example")).status == 403
+
+        let blank: http.TestRes = srv.call(post_note("+++", "same-origin", ORIGIN))
+        assert blank.status == 400 && blank.content_type() == .Some("text/html; charset=utf-8")
+        assert blank.body_text()?.contains("<li>The text field is required.</li>")
+
+        let long: str = std.text.join(["x" for _ in 0..141], "")
+        let too_long: http.TestRes = srv.call(post_note(long, "same-origin", ORIGIN))
+        assert too_long.status == 400
+        // The draft stays in the form so nothing typed is lost.
+        assert too_long.body_text()?.contains("value=\"$long\"")
+        assert srv.get("/api/notes").json<Vec<Note>>()?.is_empty()
+    }
+}

@@ -14,6 +14,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.harden` | `Cors`, `SecurityHeaders`, the loopback origin check, forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts. |
 | `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
 | `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
+| `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 
 Services are wired with Blood layers and `provide`; there is no dependency injection container.
 
@@ -24,7 +25,7 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | .NET 11 | Blood |
 |---|---|
 | `app.MapGet("/todos/{id}", ...)` | `@http.get(path: "/todos/{id}")` on an operation of a `@derive(http.Api)` service |
-| `MapGroup("/api")` | `@http.api(prefix: "/api")`, or `@http.mount` for a nested API |
+| `MapGroup("/api")` | `@http.Api(prefix: "/api")`, or `@http.mount` for a nested API |
 | `TypedResults.Ok(todo)`, `Created(...)` | return `Todo`, or `http.With.created(todo).with_header("Location", ...)` |
 | `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
 | `AddProblemDetails()` | errors are `application/problem+json` by default |
@@ -56,7 +57,7 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 
 ```rust
 @derive(http.Api)
-@http.api(prefix: "/api")
+@http.Api(prefix: "/api")
 pub service Todos {
     @http.get(path: "/health", public: true)
     fn health() -> str
@@ -69,7 +70,7 @@ pub service Todos {
 }
 ```
 
-A layer implementing `Todos` holds the handlers. `Todos.contract()` describes every route; [OpenAPI](#openapi) turns it into a full document.
+A layer implementing `Todos` holds the handlers. `Todos.Http.contract()` describes every route; [OpenAPI](#openapi) turns it into a full document.
 
 ## Validation
 
@@ -151,7 +152,7 @@ impl plasma.authz.PolicyType for TodosWrite {
 }
 
 @derive(http.Api, plasma.authz.Authorization)
-@http.api(prefix: "/api")
+@http.Api(prefix: "/api")
 pub service Todos {
     @http.post(path: "/todos", status: 201)
     @plasma.authz.require(policy: TodosWrite)
@@ -172,7 +173,7 @@ A caller refused only for missing scopes, with a bearer token, gets `WWW-Authent
 
 ```rust
 test "the authorization plan" {
-    plasma.authz.assert_plan(Todos.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
+    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
 GET     /api/health      anonymous
 GET     /api/todos       authenticated
 POST    /api/todos       todos.write (scopes: todos:write)
@@ -217,11 +218,11 @@ Blood wires a layer's services once, where the layer is provided, so a middlewar
 ```rust
 pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let _ = Todos.Routes.register(mut b, 0)?
+        let _ = Todos.Http.Routes.register(mut b, 0)?
     }
     fn handle(mut req: http.Request) -> http.Response {
         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
     }
 }
 ```
@@ -296,10 +297,10 @@ Blood's `http.ApiContract.openapi()` lists paths, methods and success statuses. 
 
 ```rust
 @derive(http.Api, plasma.openapi.Schemas)
-@http.api(prefix: "/api", summary: "To-dos")
+@http.Api(prefix: "/api", description: "To-dos")
 pub service Todos { ... }
 
-let document = plasma.openapi.document(Todos.contract(), [Todos.schemas()], plasma.openapi.Options {
+let document = plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
     info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
     security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
     authorization: .Some(authorization()),
@@ -314,6 +315,47 @@ let document = plasma.openapi.document(Todos.contract(), [Todos.schemas()], plas
 - `Options.types` replaces a derived schema with a richer one, such as `NewTodo.json_schema()` from `@derive(plasma.validation.Validate)`, so the document shows the validation rules.
 
 The document passes Redocly's OpenAPI 3.1 validation. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
+
+## Web pages
+
+[blood-web](https://github.com/anomalyco/blood-web) renders a `web.View` to HTML and runs WASM islands in the browser, but has no server. `plasma.web` serves its pages from an ordinary `@derive(http.Api)` service, so a page shares routing, authentication, authorization and middleware with the API next to it, the way Razor Pages sit next to minimal APIs in ASP.NET Core:
+
+```rust
+@derive(http.Api)
+pub service Site {
+    @http.get(path: "/", public: true)
+    fn home() -> http.Response
+
+    @http.post(path: "/notes", public: true)
+    @http.form(input)
+    @http.request(req)
+    fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden }
+
+    @http.get(path: "/assets/*path", public: true)
+    @http.request(req)
+    fn asset(path: str, req: http.Request) -> http.Response
+}
+
+fn home() -> http.Response {
+    let v = web.View.new<web.NoMsg>()
+    v.h1 { v => v.text("Notes") }
+    v.island_of<web.NoMsg, web_counter.State, web_counter.Msg>(web.IslandSpec { name: "counter", src: "/assets/counter.wasm" }, web_counter.init, web_counter.draw)
+    plasma.web.render(web.Head.new("Notes"), v)
+}
+fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden } {
+    plasma.web.check_same_origin(req, origin)?
+    ...
+    plasma.web.redirect("/")
+}
+fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+```
+
+- `render` and `page` answer with the document and set their own `Content-Security-Policy` and `Referrer-Policy: same-origin`, which `plasma.harden.SecurityHeaders` keeps; its API defaults would block every script and make browsers post forms with `Origin: null`. Without `Head.nonce` the page is rendered in blood-web's strict CSP mode, with no inline script. A page with no client behaviour gets no `<script>` at all.
+- `check_same_origin` replaces antiforgery tokens: it refuses with `403` a post whose `Sec-Fetch-Site` or `Origin` says another site sent it, using blood-web's `check_csrf`.
+- `Assets.Dir(dir)` reads a folder once at startup and serves it with blood-web's MIME types and `ETag`s, answering `304` to `If-None-Match`. Names `web_build` hashed, such as `app.3f2a9c1b04de.css`, are cached for a year. `Assets.None` serves nothing.
+- Form bodies bind with `@derive(http.Query)` and `@http.form`, and `@derive(plasma.validation.Validate)` checks them; show the messages on the page instead of a JSON problem.
+
+An island is a separate package built twice: natively, so the server renders it with its own `draw`, and for `wasm32-unknown-unknown`, so the browser resumes that HTML. [`examples/web_app`](../examples/web_app) is a notes site with a counter island ([`examples/web_counter`](../examples/web_counter)); its `build-assets.sh` writes blood-dom.js, `counter.wasm` and the stylesheet to `dist/`. blood-web is pinned to a commit in `package.lock`.
 
 ## One server for an API and MCP
 
@@ -370,4 +412,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Output caching, antiforgery, multiple authentication schemes on one API, and Server-Sent Events results come next.
+Output caching, multiple authentication schemes on one API, and Server-Sent Events results come next.

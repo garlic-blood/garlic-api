@@ -1,0 +1,11 @@
+/// The counter island of `examples/web_app`: one `draw` renders it on the server and runs it in
+/// the browser as a zero-import `wasm32` module.
+Package {
+    name: "web_counter"
+    version: "0.1.0"
+    entry: "web_counter.root"
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web", rev: "c5a040364734a80a847bca44cd63f6c66fcfdd15", path: "pkg/web" } }
+    ]
+    ffi: Ffi { symbols: ["bw_*"] }
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "web_app"
+    version: "0.1.0"
+    entry: "web_app.main"
+    deps: [
+        Dep { name: "plasma.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.results", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.validation", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.harden", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.host", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "web_counter" }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web", rev: "c5a040364734a80a847bca44cd63f6c66fcfdd15", path: "pkg/web" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

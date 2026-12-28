@@ -11,7 +11,7 @@ priv fn fixture() -> str {
 }
 
 test "HttpArena baseline sums the query, then the body" {
-    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+    provide { BenchLive, Bench.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let get = srv.get("/baseline11?a=13&b=42")
         assert get.status == 200 && get.body_text()? == "55"
@@ -23,7 +23,7 @@ test "HttpArena baseline sums the query, then the body" {
 }
 
 test "HttpArena json reverses and rotates every array, keeping every value" {
-    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+    provide { BenchLive, Bench.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         // The example in HttpArena's implementation guide.
         let body: str = r#"{"version":4,"tags":["a","b","c","d"],"orders":[{"uid":482913077,"lines":[1,2,3]},{"uid":731004512,"lines":[]}]}"#
@@ -51,7 +51,7 @@ test "json reordering matches the guide's arithmetic" {
 }
 
 test "the-benchmarker v2 routes answer as the contract says" {
-    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+    provide { BenchLive, Bench.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let root = srv.get("/")
         assert root.status == 200 && root.body_text()? == ""
@@ -83,7 +83,7 @@ test "the-benchmarker v2 routes answer as the contract says" {
 }
 
 test "deserialization checks the media type first, then every item" {
-    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+    provide { BenchLive, Bench.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         for ct in ["application/json", "application/json; charset=utf-8", "application/problem+json", "text/x-json", "application/jsonrequest", "APPLICATION/JSON"] {
             let res = srv.call(http.TestReq.post("/deserialization").header("Content-Type", ct).body_text(fixture()))

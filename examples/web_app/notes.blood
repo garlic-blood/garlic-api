@@ -1,0 +1,145 @@
+/// A notes site written the way ASP.NET Core Razor Pages sit next to a minimal API: the home
+/// page is HTML rendered on the server with blood-web, its form posts back to the server, and
+/// a JSON endpoint reads the same store. The page works with JavaScript off; with it on, the
+/// counter is a WASM island that takes over the server's HTML.
+namespace web_app
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: u64,
+    pub text: str,
+}
+
+/// The form on the home page. The rules check every post, the way .NET checks a page model.
+@derive(std.Json, http.Query, plasma.validation.Validate)
+pub struct NewNote {
+    @plasma.validation.Validate(required: true, max_length: 140)
+    pub text: str = "",
+}
+
+@derive(http.Api)
+pub service Site {
+    /// The notes, a form to add one, and the counter island.
+    @http.get(path: "/", public: true)
+    fn home() -> http.Response
+
+    /// Adds a note from the form and goes back to the home page, or shows the page again with
+    /// what was wrong.
+    @http.post(path: "/notes", public: true)
+    @http.form(input)
+    @http.request(req)
+    fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden }
+
+    /// The notes as JSON.
+    @http.get(path: "/api/notes", public: true)
+    fn notes() -> Vec<Note>
+
+    /// blood-dom.js, the island module and the stylesheet.
+    @http.get(path: "/assets/*path", public: true)
+    @http.request(req)
+    fn asset(path: str, req: http.Request) -> http.Response
+}
+
+/// Where notes live.
+pub shareable service NoteStore {
+    fn add(text: str) -> Note
+    fn all() -> Vec<Note>
+}
+
+/// Notes in memory, gone when the process stops.
+pub layer NoteStore.Memory: NoteStore {
+    let notes: std.sync.Mutex<Vec<Note>> = std.sync.Mutex.new([])
+
+    fn add(text: str) -> Note {
+        std.sync.Mutex.with<Vec<Note>, Note>(notes, |mut all: Vec<Note>| -> Note {
+            let note: Note = Note { id: all.len() + 1, text: text.clone() }
+            all.push(note.clone())
+            note
+        })
+    }
+
+    fn all() -> Vec<Note> {
+        std.sync.Mutex.with<Vec<Note>, Vec<Note>>(notes, |mut all: Vec<Note>| -> Vec<Note> { all.clone() })
+    }
+}
+
+/// The handlers. `origin` is this site's own origin, such as `https://notes.example`, which a
+/// form post must come from.
+pub layer SiteLive(origin: str): Site needs { NoteStore, plasma.web.Assets, plasma.validation.Messages } {
+    fn home() -> http.Response { home_page(NoteStore.all(), "", []) }
+
+    fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden } {
+        plasma.web.check_same_origin(req, origin)?
+        let errors: plasma.validation.Errors = plasma.validation.Errors.new()
+        NewNote.validate(input, mut errors)
+        if !errors.is_empty() {
+            let messages: Vec<str> = [plasma.validation.Messages.message(v.field, v.rule) for v in errors.violations()]
+            let res: http.Response = home_page(NoteStore.all(), input.text, messages)
+            res.status = 400
+            return res
+        }
+        let _ = NoteStore.add(input.text.trim())
+        plasma.web.redirect("/")
+    }
+
+    fn notes() -> Vec<Note> { NoteStore.all() }
+
+    fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+}
+
+/// The home page with `notes`, the form holding `draft`, and `errors` above it.
+pub fn home_page(notes: Vec<Note>, draft: str, errors: Vec<str>) -> http.Response {
+    let head: web.Head = web.Head.new("Notes")
+    head.stylesheet("/assets/app.css")
+    let v: web.View<web.NoMsg> = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.h1 { v => v.text("Notes") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/notes")
+            v.label { v =>
+                v.attr("for", "text")
+                v.text("New note")
+            }
+            v.input { v =>
+                v.id("text")
+                v.name_attr("text")
+                v.attr("value", draft)
+                v.attr("maxlength", "140")
+                v.required(true)
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.text("Add")
+            }
+        }
+        if !errors.is_empty() {
+            v.ul { v =>
+                v.class("errors")
+                v.role("alert")
+                for e in errors { v.li { v => v.text(e) } }
+            }
+        }
+        if notes.is_empty() {
+            v.p { v =>
+                v.class("empty")
+                v.text("No notes yet.")
+            }
+        } else {
+            v.ul { v =>
+                v.class("notes")
+                for n in notes { v.li { v => v.text(n.text) } }
+            }
+        }
+        v.section { v =>
+            v.h2 { v => v.text("Counter island") }
+            v.p { v => v.text("Rendered here on the server, then run in the browser as WebAssembly.") }
+            v.island_of<web.NoMsg, web_counter.State, web_counter.Msg>(
+                web.IslandSpec { name: "counter", src: "/assets/counter.wasm", state: "0" },
+                web_counter.init,
+                web_counter.draw,
+            )
+        }
+    }
+    plasma.web.render(move head, v)
+}

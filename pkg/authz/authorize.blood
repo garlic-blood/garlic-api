@@ -387,7 +387,7 @@ priv fn scopes_of(need: Requirement) -> Vec<str> {
 ///
 ///     fn handle(mut req: http.Request) -> http.Response {
 ///         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
 ///     }
 ///
 /// Provide [[Caller.Slot]] once, next to the app's other services.

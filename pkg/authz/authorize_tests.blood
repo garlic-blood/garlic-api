@@ -1,7 +1,7 @@
 namespace plasma.authz
 
 @derive(http.Api)
-@http.api(prefix: "/v1")
+@http.Api(prefix: "/v1")
 pub service AzTest {
     @http.get(path: "/ping", public: true)
     fn ping() -> str
@@ -69,7 +69,7 @@ priv layer CountingAuth: plasma.auth.Authenticator, AuthCount needs { plasma.aut
 }
 
 test "Plan.compile refuses rules naming unknown operations, groups, or policies" {
-    let c: http.ApiContract = AzTest.contract()
+    let c: http.ApiContract = AzTest.Http.contract()
     let errors: Vec<str> = []
     for o in [
         AuthorizationOptions { rules: [require_operation("nope", "admin")], policies: [Policy.named("admin")] },
@@ -94,7 +94,7 @@ test "Plan.compile refuses rules naming unknown operations, groups, or policies"
 }
 
 test "a group covers its own path and paths below it, not siblings sharing a prefix" {
-    let plan: Plan = Plan.compile(AzTest.contract(), az_options())?
+    let plan: Plan = Plan.compile(AzTest.Http.contract(), az_options())?
     let admin: Requirement = .Policies([Policy.named("admin").require_role(["admin"])])
     assert plan.requirement(.Get, "/v1/admin") == admin
     assert plan.requirement(.Get, "/v1/admin/users") == admin
@@ -111,7 +111,7 @@ test "allow_anonymous beats policies and the fallback, and Anonymous fallback op
         rules: [require_group("/v1/admin", "admin"), allow_anonymous("admin_home")],
         fallback: .Anonymous,
     }
-    let plan: Plan = Plan.compile(AzTest.contract(), open)?
+    let plan: Plan = Plan.compile(AzTest.Http.contract(), open)?
     assert plan.requirement(.Get, "/v1/admin") == .Anonymous
     assert plan.requirement(.Get, "/v1/me") == .Anonymous
     assert plan.requirement(.Get, "/v1/admin/users") is .Policies(_)
@@ -121,7 +121,7 @@ test "the report lists every endpoint with what it requires, sorted by path" {
     let options: AuthorizationOptions = az_options()
     options.policies.push(Policy.named("acme").require_claim("tenant", ["acme", "beta"]).require_claim("email", []))
     options.rules.push(require_operation("administrators", "acme"))
-    let plan: Plan = Plan.compile(AzTest.contract(), options)?
+    let plan: Plan = Plan.compile(AzTest.Http.contract(), options)?
     assert plan.report() == "GET     /v1/admin          admin (roles: admin)
 GET     /v1/admin/users    admin (roles: admin)
 GET     /v1/administrators acme (claim tenant: acme | beta; claim email)
@@ -132,7 +132,7 @@ GET     /v1/ping           anonymous
 }
 
 test "assert_plan passes when the plan matches the report" {
-    assert_plan(AzTest.contract(), AuthorizationOptions { fallback: .Anonymous }, "GET     /v1/admin          anonymous
+    assert_plan(AzTest.Http.contract(), AuthorizationOptions { fallback: .Anonymous }, "GET     /v1/admin          anonymous
 GET     /v1/admin/users    anonymous
 GET     /v1/administrators anonymous
 GET     /v1/me             anonymous
@@ -142,7 +142,7 @@ GET     /v1/ping           anonymous
 }
 
 @derive(http.Api)
-@http.api(prefix: "/kids")
+@http.Api(prefix: "/kids")
 pub service AzKids {
     @http.get(path: "/list")
     fn list() -> str
@@ -151,10 +151,10 @@ pub service AzKids {
 /// Mounts a child before its own routes, so contract order and route ids differ: the contract
 /// lists `/p/kids/list` first, but the router numbers the parent's own routes first.
 @derive(http.Api)
-@http.api(prefix: "/p")
+@http.Api(prefix: "/p")
 pub service AzParent {
     @http.mount(path: "/")
-    fn kids(mut r: http.At<AzKids.Routes>) -> http.Response
+    fn kids(mut r: http.At<AzKids.Http.Routes>) -> http.Response
 
     @http.get(path: "/open", public: true)
     fn open() -> str
@@ -164,14 +164,14 @@ pub service AzParent {
 }
 
 test "the route index answers by route id, wherever the app numbers its routes" {
-    let c: http.ApiContract = AzParent.contract()
+    let c: http.ApiContract = AzParent.Http.contract()
     assert [e.path.clone() for e in c.endpoints] == ["/p/kids/list", "/p/open", "/p/open"]
     let plan: Plan = Plan.compile(c, AuthorizationOptions {
         policies: [Policy.named("admin").require_role(["admin"])],
         rules: [require_operation("post_open", "admin")],
     })?
     let b: http.RouterBuilder = http.RouterBuilder.new()
-    let _ = AzParent.Routes.register(mut b, 40)?
+    let _ = AzParent.Http.Routes.register(mut b, 40)?
     let router: http.Router = b.compile()?
     let index: RouteIndex = plan.index(router)?
     let admin: Requirement = .Policies([Policy.named("admin").require_role(["admin"])])
@@ -183,7 +183,7 @@ test "the route index answers by route id, wherever the app numbers its routes" 
     assert index.requirement(39) == .Authenticated && index.requirement(43) == .Authenticated && index.requirement(http.NO_ROUTE) == .Authenticated
 
     // A contract for another API than the router serves refuses to start.
-    let other: Result<RouteIndex, ConfigError> = try Plan.compile(AzTest.contract(), AuthorizationOptions {})?.index(router)
+    let other: Result<RouteIndex, ConfigError> = try Plan.compile(AzTest.Http.contract(), AuthorizationOptions {})?.index(router)
     assert other.err() == .Some(ConfigError { message: "GET /v1/ping is in the contract, but no route serves it" })
 }
 
@@ -220,7 +220,7 @@ priv fn api_keys() -> plasma.auth.ApiKeyOptions {
 test "API keys authenticate their principal, and unknown keys are refused with an ApiKey challenge" {
     let keys: plasma.auth.ApiKeyOptions = api_keys()
     let rules: AuthorizationOptions = az_options()
-    provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules) } {
+    provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.get("/v1/ping").body_text()? == "pong"
         assert srv.get("/v1/me").status == 401
@@ -241,7 +241,7 @@ test "API keys authenticate their principal, and unknown keys are refused with a
 test "Authorize authenticates once and hands the caller to the handler, only for that request" {
     let keys: plasma.auth.ApiKeyOptions = api_keys()
     let rules: AuthorizationOptions = az_options()
-    provide { plasma.auth.Authenticator.ApiKeys(keys), CountingAuth, Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules) } {
+    provide { plasma.auth.Authenticator.ApiKeys(keys), CountingAuth, Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
         let srv: http.TestServer = http.TestServer.new()?
         let me = srv.call(http.TestReq.get("/v1/me").header("X-API-Key", "k-admin-9876543210"))
         assert me.body_text()? == "ApiKey:ops:admin::"
@@ -265,7 +265,7 @@ test "a bearer token's roles, scopes and other claims become the principal" {
     provide {
         std.sys.Clock.Fixed,
         plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
-        Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules),
+        Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
     } {
         let now: i64 = std.time.wall_ns() / 1_000_000_000
         let sign: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
@@ -298,7 +298,7 @@ test "a bearer token missing only scopes gets an insufficient_scope challenge na
     provide {
         std.sys.Clock.Fixed,
         plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
-        Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules),
+        Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
     } {
         let now: i64 = std.time.wall_ns() / 1_000_000_000
         let sign: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?

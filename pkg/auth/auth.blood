@@ -63,7 +63,7 @@ pub fn user_opt(req: http.Request) -> Option<plasma.core.Principal> needs { Auth
 ///
 ///     fn handle(mut req: http.Request) -> http.Response {
 ///         let caller: Option<plasma.core.Principal> = plasma.auth.user_opt(req)
-///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
 ///     }
 pub service CurrentUser {
     /// The caller, or a `401` when the request isn't authenticated (only possible on endpoints

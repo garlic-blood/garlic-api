@@ -1,7 +1,7 @@
 /// Serving several HTTP surfaces on one server.
 ///
 /// Blood's `http` serves one `http.Exchange`. [[WithApp]] puts an `http.App`, such as the
-/// `{T}.App` of a `@derive(http.Api)` service, next to the exchange below it, so a REST API and
+/// `{T}.Http.App` of a `@derive(http.Api)` service, next to the exchange below it, so a REST API and
 /// the MCP endpoint (`mcp.http.Endpoint`) answer on the same port. Route ids split the two: the
 /// app registers from 0, and the exchange below registers from `first_inner_id` up.
 ///

@@ -3,7 +3,7 @@
 /// on an operation that doesn't exist is a compile error rather than a failure at startup:
 ///
 ///     @derive(http.Api, plasma.authz.Authorization)
-///     @http.api(prefix: "/api")
+///     @http.Api(prefix: "/api")
 ///     pub service Todos {
 ///         @http.get(path: "/health")
 ///         @plasma.authz.anonymous

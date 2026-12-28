@@ -27,7 +27,7 @@ test "public endpoints answer anonymous callers, everything else needs a token" 
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -53,7 +53,7 @@ test "public endpoints answer anonymous callers, everything else needs a token" 
 
 // Review a change to this text like a change to the policies: it is what Authorize enforces.
 test "the authorization plan" {
-    plasma.authz.assert_plan(Todos.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
+    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
 GET     /api/health      anonymous
 GET     /api/todos       authenticated
 POST    /api/todos       todos.write (scopes: todos:write)
@@ -68,7 +68,7 @@ test "tokens that are forged, expired, or minted for another API are refused" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let now: i64 = now_secs()
@@ -103,7 +103,7 @@ test "policies give 403 to callers missing a scope or role" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let reader: str = token("ada", [], ["todos:read"])?
@@ -131,7 +131,7 @@ test "invalid bodies get a 400 validation problem listing every field" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let writer: str = token("ada", [], ["todos:write"])?
@@ -157,7 +157,7 @@ test "typed results: 201 with Location, then 200, 404 and 204" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let ada: str = token("ada", [], ["todos:write"])?
@@ -190,7 +190,7 @@ test "tokens without a subject are refused rather than sharing one owner" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let iss: str = std.json.encode(ISSUER)
@@ -216,7 +216,7 @@ test "an API key and a token with the same subject don't share to-dos" {
         provide {
             plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()),
             TodosApp, http.Exchange.FromApp,
-            plasma.authz.Authorize(Todos.contract(), authorization()),
+            plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         } {
             let srv: http.TestServer = http.TestServer.new()?
             let ada: str = token("ada", [], ["todos:write"])?
@@ -225,7 +225,7 @@ test "an API key and a token with the same subject don't share to-dos" {
         provide {
             plasma.auth.Authenticator.ApiKeys(api_keys),
             TodosApp, http.Exchange.FromApp,
-            plasma.authz.Authorize(Todos.contract(), authorization()),
+            plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         } {
             let srv: http.TestServer = http.TestServer.new()?
             let mine = srv.call(http.TestReq.get("/api/todos").header("X-API-Key", "k-ada-0123456789"))
@@ -242,7 +242,7 @@ test "every answer carries security headers, and CORS covers refusals" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -282,7 +282,7 @@ test "the OpenAPI document is public and shows what each route requires" {
         std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         plasma.openapi.Serve(openapi()?, plasma.openapi.ServeOptions {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -317,9 +317,9 @@ test "the served stack: hosts, per-client and per-caller rate limits behind the 
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
-        plasma.harden.RequestTimeouts(Todos.contract(), timeouts()),
-        plasma.harden.RateLimit(Todos.contract(), rate_limits()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
+        plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
         plasma.harden.Cors(cors()),
         plasma.harden.AllowedHosts(allowed_hosts()),
         plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
@@ -364,9 +364,9 @@ test "with --https-redirect, requests the proxy got over plain http are sent to 
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.contract(), authorization()),
-        plasma.harden.RequestTimeouts(Todos.contract(), timeouts()),
-        plasma.harden.RateLimit(Todos.contract(), rate_limits()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
+        plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
         plasma.harden.Cors(cors()),
         plasma.harden.HttpsRedirection(redirect),
         plasma.harden.AllowedHosts(allowed_hosts()),

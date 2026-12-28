@@ -55,7 +55,7 @@ impl plasma.authz.PolicyType for Admin {
 // `plasma.openapi.Schemas` adds the JSON Schemas and these doc comments to `openapi()`, and
 // `plasma.authz.Authorization` turns the attributes into `Todos.authorization()`.
 @derive(http.Api, plasma.openapi.Schemas, plasma.authz.Authorization)
-@http.api(prefix: "/api", summary: "To-dos")
+@http.Api(prefix: "/api", description: "To-dos")
 pub service Todos {
     /// Answers `ok` while the server is up.
     @http.get(path: "/health", public: true)
@@ -88,7 +88,7 @@ pub service Todos {
 /// The OpenAPI 3.1 document: routes, schemas, and the security each route requires under
 /// [[authorization]].
 pub fn openapi() -> str fails { plasma.openapi.DocumentError } {
-    plasma.openapi.document(Todos.contract(), [Todos.schemas()], plasma.openapi.Options {
+    plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
         info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
         security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
         authorization: .Some(authorization()),
@@ -223,11 +223,11 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.va
 /// because it's provided outside.
 pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let _ = Todos.Routes.register(mut b, 0)?
+        let _ = Todos.Http.Routes.register(mut b, 0)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
     }
 }

@@ -2,7 +2,7 @@ namespace plasma.auth
 
 /// Answers `/me` with the caller: id, roles, scopes and claims.
 @derive(http.Api)
-@http.api(prefix: "")
+@http.Api(prefix: "")
 pub service AuthProbe {
     @http.get(path: "/me")
     @http.request(req)
@@ -31,7 +31,7 @@ priv fn hs256(payload: str, typ: Option<str>) -> str fails { jwt.Error } {
 
 test "a token without a subject is refused instead of becoming the empty subject" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let ok = srv.call(http.TestReq.get("/me").bearer(hs256(r#"{"iss":"iss","aud":"aud","sub":"ada","exp":60}"#, .Some("at+jwt"))?))
         assert ok.status == 200 && ok.body_text()?.starts_with(r#"["Bearer","iss","ada"] "#)
@@ -44,7 +44,7 @@ test "a token without a subject is refused instead of becoming the empty subject
 
 test "the principal carries its issuer, and non-string claims keep their JSON text" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "https://login.example.com", audience: "aud" }), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "https://login.example.com", audience: "aud" }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let payload: str = r#"{"iss":"https://login.example.com","aud":"aud","sub":"ada","exp":60,"roles":["admin"],"email_verified":true,"tenant_id":42,"ratio":1.5,"address":{"country":"NZ"},"groups":["a",7,null],"nothing":null}"#
         let me = srv.call(http.TestReq.get("/me").bearer(hs256(payload, .Some("at+jwt"))?))
@@ -55,7 +55,7 @@ test "the principal carries its issuer, and non-string claims keep their JSON te
 test "token_type: at+jwt accepts only access tokens, and by default any typ passes" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     let payload: str = r#"{"iss":"iss","aud":"aud","sub":"ada","exp":60}"#
-    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "iss", audience: "aud", token_type: .Some("at+jwt") }), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { issuer: "iss", audience: "aud", token_type: .Some("at+jwt") }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.call(http.TestReq.get("/me").bearer(hs256(payload, .Some("at+jwt"))?)).status == 200
         assert srv.call(http.TestReq.get("/me").bearer(hs256(payload, .Some("application/AT+JWT"))?)).status == 200
@@ -64,7 +64,7 @@ test "token_type: at+jwt accepts only access tokens, and by default any typ pass
         assert srv.call(http.TestReq.get("/me").bearer(hs256(payload, .None)?)).status == 401
     }
     let lax_key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move lax_key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move lax_key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.call(http.TestReq.get("/me").bearer(hs256(payload, .Some("JWT"))?)).status == 200
         assert srv.call(http.TestReq.get("/me").bearer(hs256(payload, .None)?)).status == 200
@@ -73,12 +73,12 @@ test "token_type: at+jwt accepts only access tokens, and by default any typ pass
 
 test "API keys and tokens with the same subject are different callers" {
     let keys: ApiKeyOptions = ApiKeyOptions { keys: [ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "" } }] }
-    let key_id: str = provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    let key_id: str = provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         srv.call(http.TestReq.get("/me").header("X-API-Key", "k-ada-0123456789")).body_text()?
     }
     let jwt_key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let token_id: str = provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move jwt_key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    let token_id: str = provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move jwt_key, JwtBearerOptions { issuer: "iss", audience: "aud" }), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         srv.call(http.TestReq.get("/me").bearer(hs256(r#"{"iss":"iss","aud":"aud","sub":"ada","exp":60}"#, .Some("at+jwt"))?)).body_text()?
     }
@@ -88,7 +88,7 @@ test "API keys and tokens with the same subject are different callers" {
 
 test "a refused or missing API key gets a challenge naming the header" {
     let keys: ApiKeyOptions = ApiKeyOptions { header: "X-Key", keys: [ApiKey { key: "k-ops-0123456789", principal: plasma.core.Principal { subject: "ops", scheme: "" } }] }
-    provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let missing = srv.get("/me")
         assert missing.status == 401 && missing.header("WWW-Authenticate") == .Some("ApiKey header=\"X-Key\"")
@@ -112,7 +112,7 @@ test "API key digests are taken once, when the layer is provided" {
 test "JwtBearerKeys accepts PyJWT's RSA, PSS, ECDSA and EdDSA access tokens and refuses ID tokens" {
     let keys: Vec<plasma.jose.JwtKey> = plasma.jose.jwk_set(JWKS_V1)?
     let options: JwtBearerOptions = JwtBearerOptions { issuer: FIX_ISSUER, audience: FIX_AUDIENCE, token_type: .Some("at+jwt") }
-    provide { std.sys.Clock.Fixed, plasma.jose.JwtKeys.Static(keys), Authenticator.JwtBearerKeys(options), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, plasma.jose.JwtKeys.Static(keys), Authenticator.JwtBearerKeys(options), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         for token in [RS256_TOKEN, RS384_TOKEN, PS256_TOKEN, PS384_TOKEN, ES256_TOKEN, ES384_TOKEN, EDDSA_TOKEN] {
             let me = srv.call(http.TestReq.get("/me").bearer(token))

@@ -1,0 +1,60 @@
+/// Serves the notes site. Build its assets first (blood-dom.js, the counter island and the
+/// stylesheet), then the server:
+///
+///     examples/web_app/build-assets.sh            # writes examples/web_app/dist
+///     blood build web_app.main -o /tmp/web-app
+///     /tmp/web-app 8080 --assets examples/web_app/dist
+///
+/// Behind a proxy, pass the origin browsers use, so form posts from it are accepted:
+/// `--origin https://notes.example`.
+namespace web_app
+
+priv const USAGE: str = "usage: web_app [PORT] [--assets DIR] [--origin URL]"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let port_arg: str = ""
+    let assets: str = "examples/web_app/dist"
+    let origin: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "--assets" || args[i] == "--origin") && i + 1 < args.len() {
+            if args[i] == "--assets" { assets = args[i + 1].clone() } else { origin = args[i + 1].clone() }
+            i += 2
+        } else if port_arg.is_empty() && !args[i].starts_with("--") {
+            port_arg = args[i].clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    let served: Result<(), str> = try {
+        let port: u16 = if port_arg.is_empty() { 8080 } else { std.num.parse_u64(port_arg)?.to_u16() }
+        let site: str = if origin.is_empty() { "http://localhost:$port" } else { origin.clone() }
+        std.sys.Stdio.eprintln("web_app: serving http://localhost:$port with assets from $assets")
+        provide {
+            NoteStore.Memory,
+            plasma.validation.Messages.English,
+            plasma.web.Assets.Dir(assets),
+            SiteLive(site),
+            Site.Http.App,
+            http.Exchange.FromApp,
+            plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+            http.SseHub.None,
+        } {
+            plasma.host.serve(port)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        std.Malformed { .. } => .Err("PORT must be a number"),
+        std.Overflow { .. } => .Err("PORT is too large"),
+        _ => .Err("routes conflict"),
+    }
+    if served is .Err(message) {
+        std.sys.Stdio.eprintln("web_app: $message")
+        return 1
+    }
+    0
+}

@@ -1,7 +1,7 @@
 namespace plasma.harden
 
 @derive(http.Api)
-@http.api(prefix: "/v1")
+@http.Api(prefix: "/v1")
 pub service LimitTest {
     @http.get(path: "/ping", public: true)
     fn ping() -> str
@@ -71,7 +71,7 @@ test "Retry-After counts whole seconds up to the instant a permit returns" {
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
         std.sim.ClockCtrl.set_mono(1_000 * SEC)
         let srv: http.TestServer = http.TestServer.new()?
@@ -110,7 +110,7 @@ test "a spoofed X-Forwarded-For from an untrusted address doesn't get a fresh ra
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
         Peer.Fixed("203.0.113.7", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         assert answer(srv, from("198.51.100.1", "/v1/search")) == "200 -"
@@ -132,7 +132,7 @@ test "the global policy covers every request, endpoint policies add to it, and e
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         // The group policy: one report a minute, across the group's endpoints.
@@ -164,7 +164,7 @@ test "Principal partitions count each caller, and anonymous callers by address" 
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.ApiKeys(keys),
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let ada: str = "k-ada-0123456789abcdef"
@@ -188,7 +188,7 @@ test "IPv6 clients count by /64 network" {
     provide {
         std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         assert answer(srv, from("2001:db8:1:2::1", "/v1/ping")) == "200 -"
@@ -213,7 +213,7 @@ test "rate limit options naming what doesn't exist refuse to start" {
         let started: Result<str, ConfigError> = try {
             provide {
                 std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct,
-                LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.contract(), options),
+                LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
             } { "started" }
         }
         assert started.is_err()
@@ -233,7 +233,7 @@ test "a handler that overruns its endpoint's timeout answers 504, and the rest a
     let options: TimeoutOptions = TimeoutOptions { rules: [timeout("work", 100)] }
     provide {
         std.sim.SimClockStore(), std.sim.SimClock,
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         std.sim.ClockCtrl.set_mono(ARRIVAL)
@@ -251,7 +251,7 @@ test "the time spent receiving the request counts, and the handler doesn't run o
     let options: TimeoutOptions = TimeoutOptions { rules: [timeout("work", 100)], status: 503 }
     provide {
         std.sim.SimClockStore(), std.sim.SimClock,
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.contract(), options), SlowUpload(150),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.Http.contract(), options), SlowUpload(150),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         std.sim.ClockCtrl.set_mono(ARRIVAL)
@@ -268,7 +268,7 @@ test "an operation's timeout beats its group's, and a longer group beats a short
     }
     provide {
         std.sim.SimClockStore(), std.sim.SimClock,
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         std.sim.ClockCtrl.set_mono(ARRIVAL)
@@ -283,7 +283,7 @@ test "an operation's timeout beats its group's, and a longer group beats a short
     ]
     for o in bad {
         let started: Result<str, ConfigError> = try {
-            provide { std.sim.SimClockStore(), std.sim.SimClock, LimitTestLive, LimitTest.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.contract(), o) } { "started" }
+            provide { std.sim.SimClockStore(), std.sim.SimClock, LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RequestTimeouts(LimitTest.Http.contract(), o) } { "started" }
         }
         assert started.is_err()
     }
@@ -295,7 +295,7 @@ priv fn through_own_stack(options: RateLimitOptions, client: str) -> str needs {
     let fwd: ForwardedOptions = proxy()
     provide {
         plasma.auth.Authenticator.None, Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
-        LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimit(LimitTest.contract(), options),
+        LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         answer(srv, from(client, "/v1/search"))
@@ -324,7 +324,7 @@ test "RateLimit refuses to start when its store lacks one of its policies" {
     let started: Result<str, ConfigError> = try {
         provide {
             std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct, RateLimitStore.Memory(store),
-            LimitTestLive, LimitTest.App, http.Exchange.FromApp, RateLimit(LimitTest.contract(), limits),
+            LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimit(LimitTest.Http.contract(), limits),
         } { "started" }
     }
     assert started.is_err()

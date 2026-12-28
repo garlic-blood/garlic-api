@@ -16,7 +16,7 @@ impl PolicyType for WriteScope {
 
 /// Every operation needs `Editors`, `publish` also `WriteScope`, and `preview` is open.
 @derive(http.Api, Authorization)
-@http.api(prefix: "/docs")
+@http.Api(prefix: "/docs")
 @plasma.authz.require(policy: Editors)
 pub service AzDocs {
     @http.get(path: "/health", public: true)
@@ -54,7 +54,7 @@ test "attributes become rules, with each policy listed once" {
         require_operation("publish", "editors"),
         allow_anonymous("preview"),
     ]
-    assert_plan(AzDocs.contract(), options, "GET     /docs/health       anonymous
+    assert_plan(AzDocs.Http.contract(), options, "GET     /docs/health       anonymous
 GET     /docs/{id}         editors (roles: editor)
 GET     /docs/{id}/preview anonymous
 POST    /docs/{id}/publish write (scopes: docs:write), editors (roles: editor)
@@ -62,10 +62,10 @@ POST    /docs/{id}/publish write (scopes: docs:write), editors (roles: editor)
 }
 
 test "operations without attributes keep the fallback" {
-    assert_plan(AzPlain.contract(), AzPlain.authorization(), "GET     /a authenticated
+    assert_plan(AzPlain.Http.contract(), AzPlain.authorization(), "GET     /a authenticated
 PUT     /a write (scopes: docs:write)
 ")?
     let open: AuthorizationOptions = AzPlain.authorization()
     open.fallback = .Anonymous
-    assert Plan.compile(AzPlain.contract(), open)?.requirement(.Get, "/a") == .Anonymous
+    assert Plan.compile(AzPlain.Http.contract(), open)?.requirement(.Get, "/a") == .Anonymous
 }

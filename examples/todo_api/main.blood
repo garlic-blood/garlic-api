@@ -88,7 +88,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
     }
     let served: Result<(), str> = try {
         let port: u16 = if rest.len() == 1 { std.num.parse_u64(rest[0])?.to_u16() } else { 8080 }
-        let contract: http.ApiContract = Todos.contract()
+        let contract: http.ApiContract = Todos.Http.contract()
         let rules: plasma.authz.AuthorizationOptions = authorization()
         let bearer: plasma.auth.JwtBearerOptions = bearer_options()
         let origins: http.CorsConfig = cors()

@@ -20,7 +20,7 @@ impl http.Status for Gone {
 }
 
 @derive(http.Api, Schemas)
-@http.api(prefix: "/notes", summary: "Notes")
+@http.Api(prefix: "/notes", description: "Notes")
 pub service NoteApi {
     @http.get(path: "/ping", public: true)
     fn ping() -> str
@@ -53,7 +53,7 @@ priv fn rules() -> plasma.authz.AuthorizationOptions {
 }
 
 priv fn doc_of(options: Options) -> std.json.Value fails { DocumentError, std.json.Bad } {
-    std.json.Value.parse(document(NoteApi.contract(), [NoteApi.schemas()], options)?)?
+    std.json.Value.parse(document(NoteApi.Http.contract(), [NoteApi.schemas()], options)?)?
 }
 
 priv fn op(doc: std.json.Value, path: str, method: str) -> std.json.Value fails { std.NotFound } {
@@ -96,7 +96,7 @@ test "a rule naming a missing operation is an error, as Authorize refuses to sta
         policies: [plasma.authz.Policy.named("p")],
         rules: [plasma.authz.require_operation("nope", "p")],
     }
-    let built: Result<str, DocumentError> = try document(NoteApi.contract(), [NoteApi.schemas()], Options { authorization: .Some(bad) })
+    let built: Result<str, DocumentError> = try document(NoteApi.Http.contract(), [NoteApi.schemas()], Options { authorization: .Some(bad) })
     assert built is .Err(e) && e.message.contains("nope")
 }
 
@@ -142,11 +142,11 @@ priv layer NotesLive: NoteApi {
 }
 
 test "Serve answers the document and passes other requests on" {
-    let text: str = document(NoteApi.contract(), [NoteApi.schemas()], Options { authorization: .Some(rules()) })?
+    let text: str = document(NoteApi.Http.contract(), [NoteApi.schemas()], Options { authorization: .Some(rules()) })?
     provide {
         std.sys.Clock.Fixed, plasma.auth.Authenticator.None, plasma.authz.Caller.Slot,
-        NotesLive, NoteApi.App, http.Exchange.FromApp,
-        plasma.authz.Authorize(NoteApi.contract(), rules()),
+        NotesLive, NoteApi.Http.App, http.Exchange.FromApp,
+        plasma.authz.Authorize(NoteApi.Http.contract(), rules()),
         Serve(text, ServeOptions {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
