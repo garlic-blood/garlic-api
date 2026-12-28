@@ -1,0 +1,165 @@
+/// [[DistributedCache.Redis]]: the distributed tier in Redis (.NET's
+/// `AddStackExchangeRedisCache`), through Blood's `redis` client. Blood's TLS is pre-alpha and
+/// unaudited, so reach Redis over a private network rather than `rediss://` in production.
+namespace plasma.cache
+
+/// Where Redis is and how long to wait for it.
+pub struct RedisOptions {
+    /// `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS.
+    pub url: str,
+    /// The most connections open at once, across every thread. A request that finds them all
+    /// busy skips the distributed tier.
+    pub max_connections: u64 = 16,
+    /// How long to wait to connect, send or receive before skipping the tier.
+    pub timeout_ms: u64 = 500,
+    /// After a connection fails, how long requests skip the tier before one tries again.
+    pub retry_ms: u64 = 1_000,
+}
+
+/// Keeps the distributed tier in Redis. Values are stored with `SET ... PX`, so Redis expires
+/// them. When Redis is down, slow or out of free connections, the tier answers as if keys were
+/// missing and drops writes, so requests carry on from the local tier and the factories.
+pub layer DistributedCache.Redis(options: RedisOptions): DistributedCache needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ConfigError } {
+    let config: redis.Config = redis_config(options)?
+    let conns: std.sync.Mutex<Conns> = new_conns(options)?
+    defer close_conns(move conns)
+
+    fn get(key: str) -> Option<Vec<u8>> {
+        let .Some(lease) = checkout(conns, config, options) else { return .None }
+        let Lease { client, ticket } = move lease
+        let got: Result<Option<Vec<u8>>, redis.Error> = try client.get(key)
+        checkin(conns, options, move client, move ticket, got.is_ok())
+        match move got {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+    }
+
+    fn get_many(keys: Vec<str>) -> Vec<Option<Vec<u8>>> {
+        let missing: Vec<Option<Vec<u8>>> = [Option<Vec<u8>>.None for _ in keys]
+        let .Some(lease) = checkout(conns, config, options) else { return missing }
+        let Lease { client, ticket } = move lease
+        let got: Result<Vec<Option<Vec<u8>>>, redis.Error> = try client.mget(keys)
+        checkin(conns, options, move client, move ticket, got.is_ok())
+        match move got {
+            .Ok(v) => v,
+            .Err(_) => missing,
+        }
+    }
+
+    fn set(key: str, value: Vec<u8>, ttl_ms: u64) {
+        let .Some(lease) = checkout(conns, config, options) else { return }
+        let Lease { client, ticket } = move lease
+        let wrote: Result<redis.Value, redis.Error> = try client.set_with(key, value, redis.SetOptions { px_millis: .Some(std.num.max(ttl_ms, 1)) })
+        checkin(conns, options, move client, move ticket, wrote.is_ok())
+    }
+
+    fn remove(key: str) {
+        let .Some(lease) = checkout(conns, config, options) else { return }
+        let Lease { client, ticket } = move lease
+        let removed: Result<i64, redis.Error> = try client.del(key)
+        checkin(conns, options, move client, move ticket, removed.is_ok())
+    }
+}
+
+/// The open connections, and until when the tier is skipped after a failure.
+priv struct Conns {
+    pool: pool.Pool<redis.Client>,
+    down_until_ns: u64 = 0,
+}
+
+/// A connection checked out of [[Conns]].
+priv struct Lease {
+    client: redis.Client,
+    ticket: pool.LeaseTicket,
+}
+
+/// What [[checkout]] got under the lock.
+priv enum Checkout {
+    Ready(Lease),
+    /// A free slot: connect, outside the lock.
+    Connect(pool.LeaseTicket),
+    /// Redis is down or every connection is busy.
+    Skip,
+}
+
+priv fn redis_config(options: RedisOptions) -> redis.Config fails { ConfigError } {
+    if options.max_connections == 0 { fail ConfigError { message: "a Redis cache needs max_connections above 0" } }
+    let parsed: Result<redis.Config, redis.Error> = try redis.Config.from_url(options.url)
+    // The URL can hold a password, so the message leaves it out.
+    let .Ok(config) = parsed else { fail ConfigError { message: "the Redis cache URL is not a valid redis:// or rediss:// URL" } }
+    config.connect_timeout_ms = options.timeout_ms
+    config.read_timeout_ms = options.timeout_ms
+    config.write_timeout_ms = options.timeout_ms
+    config.client_name = "plasma.cache"
+    config
+}
+
+priv fn new_conns(options: RedisOptions) -> std.sync.Mutex<Conns> fails { ConfigError } {
+    let made: Result<pool.Pool<redis.Client>, pool.Error> = try pool.Pool.new<redis.Client>(pool.Config { max_size: options.max_connections })
+    match move made {
+        .Ok(p) => std.sync.Mutex.new(Conns { pool: p }),
+        .Err(_) => fail ConfigError { message: "a Redis cache can't keep ${options.max_connections} connections" },
+    }
+}
+
+priv fn close_conns(move conns: std.sync.Mutex<Conns>) needs { std.sys.Net, std.sys.Poll } {
+    let Conns { pool, .. } = std.sync.Mutex.into_inner(move conns)
+    for c in move pool.close() { c.close() }
+    for c in move pool.into_idle() { c.close() }
+}
+
+/// A connection to use, or `.None` to skip the tier this time.
+priv fn checkout(conns: std.sync.Mutex<Conns>, config: redis.Config, options: RedisOptions) -> Option<Lease> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let now: u64 = std.sys.Clock.now()
+    let got: Checkout = std.sync.Mutex.with(conns, |mut c: Conns| -> Checkout {
+        if now < c.down_until_ns { return Checkout.Skip }
+        let acquired: Result<pool.AcquireOutcome<redis.Client>, pool.Error> = try c.pool.acquire(now)
+        match move acquired {
+            .Ok(.Reused { value, ticket }) => Checkout.Ready(Lease { client: value, ticket }),
+            .Ok(.Create { ticket }) => Checkout.Connect(ticket),
+            .Err(_) => Checkout.Skip,
+        }
+    })
+    match move got {
+        .Ready(lease) => .Some(lease),
+        .Skip => .None,
+        .Connect(ticket) => {
+            let connected: Result<redis.Client, redis.Error> = try redis.Client.connect(config)
+            match move connected {
+                .Ok(client) => .Some(Lease { client, ticket }),
+                .Err(_) => {
+                    mark_down(conns, options, move ticket)
+                    .None
+                },
+            }
+        },
+    }
+}
+
+/// Returns `client` to the pool after a command that `succeeded`. After a failure, a broken
+/// connection or an error from Redis such as `OOM` or `READONLY`, it closes the connection and
+/// skips the tier for `retry_ms`.
+priv fn checkin(conns: std.sync.Mutex<Conns>, options: RedisOptions, move client: redis.Client, move ticket: pool.LeaseTicket, succeeded: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let healthy: bool = succeeded && !client.is_closed()
+    let retry_ns: u64 = std.u64.saturating_mul(options.retry_ms, 1_000_000)
+    let spare: Option<redis.Client> = std.sync.Mutex.with(conns, |mut c: Conns| -> Option<redis.Client> {
+        if !healthy { c.down_until_ns = std.u64.saturating_add(now, retry_ns) }
+        c.pool.release_if_healthy(move ticket, move client, healthy, now)
+    })
+    match move spare {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+/// Frees a slot whose connection never opened, and skips the tier for a while.
+priv fn mark_down(conns: std.sync.Mutex<Conns>, options: RedisOptions, move ticket: pool.LeaseTicket) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let retry_ns: u64 = std.u64.saturating_mul(options.retry_ms, 1_000_000)
+    std.sync.Mutex.with<Conns, ()>(conns, |mut c: Conns| {
+        c.down_until_ns = std.u64.saturating_add(now, retry_ns)
+        c.pool.discard(move ticket)
+    })
+}

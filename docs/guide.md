@@ -13,6 +13,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.authz` | Policies, endpoint rules and the `Authorize` middleware. |
 | `plasma.harden` | `Cors`, `SecurityHeaders`, the loopback origin check, forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts. |
 | `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
+| `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 
@@ -52,6 +53,14 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | `AddRateLimiter(...)`, `.RequireRateLimiting("p")` | `plasma.harden.RateLimit(contract, plasma.harden.RateLimitOptions { ... })`, `plasma.harden.limit("operation", "p")` |
 | `.DisableRateLimiting()` | `plasma.harden.no_limit("operation")` |
 | `.WithRequestTimeout(...)` | `plasma.harden.RequestTimeouts(contract, ...)`, `plasma.harden.timeout("operation", ms)` |
+| `AddHybridCache()`, `HybridCache.GetOrCreateAsync(...)` | `plasma.cache.HybridCache.Memory(options)`, then `plasma.cache.get_or_create(key, entry) { => ... }` |
+| `RemoveAsync(key)`, `RemoveByTagAsync(tag)` | `plasma.cache.HybridCache.remove(key)`, `plasma.cache.HybridCache.remove_by_tag(tag)` |
+| `IMemoryCache` | `plasma.cache.HybridCache` with `distributed: false`, or Blood's `cache.ShardedCache` directly |
+| `IDistributedCache`, `AddStackExchangeRedisCache(...)` | `plasma.cache.DistributedCache`, `plasma.cache.DistributedCache.Redis(plasma.cache.RedisOptions { url })` |
+| `AddOutputCache(...)`, `.CacheOutput("policy")` | `plasma.cache.OutputCache(contract, options)`, `plasma.cache.cache_output("operation", "policy")` |
+| `IOutputCacheStore.EvictByTagAsync(tag)` | `plasma.cache.HybridCache.remove_by_tag(tag)` |
+| `[ResponseCache(Duration = 60)]` | `plasma.cache.ResponseCache(contract, [plasma.cache.response_cache("operation", "public, max-age=60")])` |
+| `UseResponseCaching()` | `plasma.cache.OutputCache` for the server's copy, `plasma.cache.ConditionalRequests` for `304`s |
 
 ## Defining endpoints
 
@@ -189,7 +198,7 @@ Three authentication schemes ship:
 - `plasma.auth.Authenticator.JwtBearerKeys(options)` checks RS256, RS384, PS256, PS384, ES256, ES384 and EdDSA signatures, the algorithms identity providers such as Entra ID, Auth0, Okta and Keycloak sign with. The token's `kid` picks a key from a `plasma.jose.JwtKeys` source, and each key accepts only its own algorithm.
 - `plasma.auth.Authenticator.ApiKeys(options)` reads `X-API-Key` and compares SHA-256 digests in constant time against every known key. It hashes the keys once, when the layer is provided, and keeps only the digests. A missing or unknown key gets `WWW-Authenticate: ApiKey header="X-API-Key"`.
 
-Both JWT schemes require `exp`, the configured `iss` and `aud`, and a non-empty `sub`, and allow 60 seconds of clock skew. A token without `sub` is refused, since the caller's identity rests on it. Set `token_type: .Some("at+jwt")` to also require that header (RFC 9068, compared without case or an `application/` prefix), so an ID token, which can share the issuer, audience and keys, is refused. Turn it on only when your issuer types its access tokens that way: Entra ID and Google don't, which is why it's off by default. The to-do example turns it on. Roles come from the `roles` claim, scopes from `scope` (space-separated) or `scp`, and other claims are kept on the principal: strings as their text, and numbers, booleans and objects as their JSON text, so `email_verified: true` becomes `("email_verified", "true")`. A refused token gets `WWW-Authenticate: Bearer error="invalid_token"`, and the reason it failed stays on the server.
+Both JWT schemes require `exp`, the configured `iss` and `aud`, and a non-empty `sub`, and allow 60 seconds of clock skew. A token without `sub` is refused, since the caller's identity rests on it. Set `token_type: .Some("at+jwt")` to also require that header (RFC 9068, compared without case or an `application/` prefix), so an ID token, which can share the issuer, audience and keys, is refused. Turn it on only when your issuer types its access tokens that way: Entra ID and Google don't, which is why it's off by default. The to-do example turns it on. Roles come from the `roles` claim, scopes from `scope` (space-separated) or `scp`, and other claims are kept on the principal, except `iss` and `sub`, which are `Principal.issuer` and `subject`, and `aud`, `exp`, `nbf` and `iat`, which were already checked: strings as their text, and numbers, booleans and objects as their JSON text, so `email_verified: true` becomes `("email_verified", "true")`. A refused token gets `WWW-Authenticate: Bearer error="invalid_token"`, and the reason it failed stays on the server.
 
 A subject is only unique within its scheme and issuer. `Principal.issuer` holds the token's `iss`, and `Principal.id()` combines scheme, issuer and subject, such as `["Bearer","https://login.example.com","ada"]`. Key anything a caller owns on `id()`, not `subject`: an API key named `ada` and a token whose `sub` is `ada` are different callers.
 
@@ -264,6 +273,107 @@ plasma.harden.RateLimitOptions {
 - `plasma.harden.RateLimitStore.Memory(options)` keeps the counters. It is shareable: provide it once around `plasma.host.serve_parallel`, so every thread counts against the same limits rather than each thread allowing the full limit.
 - `plasma.harden.RateLimit(contract, options)` counts each request against the global policy, routed or not, and its endpoint's policies, on Blood's `ratelimit` token buckets. A policy allows `permits` at once and one more every `window_ms / permits`. It counts by client address (IPv6 by `/64`) or by authenticated caller. When a policy has nothing left it answers `429` with `Retry-After` set to the whole seconds until it admits the request again. `http.CorsConfig` can't expose response headers yet, so browser scripts see the `429` but not its `Retry-After`.
 - `plasma.harden.RequestTimeouts(contract, plasma.harden.TimeoutOptions { rules: [plasma.harden.timeout("export", 5_000)] })` answers `504` when the time from the request head arriving to the handler returning passes its endpoint's timeout. Handlers can't be cancelled, so a slow handler finishes its work and only its reply is dropped. Streamed answers are left alone once they start.
+
+## Caching
+
+`plasma.cache` covers ASP.NET Core's caching: a HybridCache for handlers, output caching for whole responses, cache headers for clients and proxies, and conditional requests. It builds on Blood's `cache` package for the in-memory tier, `std.sync.SingleFlight` for stampede protection, `pool` and `redis` for the Redis tier, and `std.hash.blake3` for `ETag`s.
+
+### HybridCache
+
+`plasma.cache.HybridCache.Memory(options)` keeps values in this process's memory, shared by every server thread, in front of a `plasma.cache.DistributedCache`. Like the rate-limit store, it is shareable: provide it once around `plasma.host.serve_parallel`.
+
+```rust
+provide {
+    std.tasks.PoolTasks, TodoStore.Memory,
+    plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(plasma.cache.HybridCacheOptions {}),
+} {
+    plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, ...) }?
+}
+```
+
+Handlers read through it with typed functions that store JSON. Put it in front of something slow, such as a database or another service. A hit still costs a lookup and a JSON decode, so over an in-memory store like the to-do sample's it only adds work, and the sample's `get` reads its store directly:
+
+```rust
+fn get(id: u64) -> Product fails { plasma.results.NotFound } {
+    let found: Result<Product, plasma.results.NotFound> = plasma.cache.try_get_or_create<Product, plasma.results.NotFound>("product:$id", plasma.cache.EntryOptions { expiration_ms: 60_000 }) {
+        match ProductDb.find(id) {
+            .Some(p) => .Ok(p),
+            .None => .Err(plasma.results.NotFound {}),
+        }
+    }
+    found?
+}
+```
+
+- **Stampede protection.** Concurrent callers asking for the same missing key, on any thread, wait for one factory run and share its value, as .NET's HybridCache does. A test runs 8 callers on the thread pool against a 100 ms factory and counts one run.
+- **Failures aren't cached.** `try_get_or_create` returns the factory's failure to its caller and stores nothing. Callers that were waiting on it then run the factory themselves. `get_or_create` takes a factory that can't fail.
+- **Expiration.** `EntryOptions.expiration_ms` is how long an entry lives (.NET's `Expiration`), and `local_expiration_ms` how long this process keeps its copy (`LocalCacheExpiration`). `local: false` or `distributed: false` skips a tier.
+- **Tags.** `EntryOptions.tags` labels entries, and `HybridCache.remove_by_tag(tag)` removes every entry with that tag, or every entry for `"*"`. Like .NET, removal is logical: an entry stored before its tag's removal counts as missing from then on. In this process that takes effect at once. On other servers it takes effect when they next read the entry from the distributed tier, so a copy they already hold locally lasts until its `local_expiration_ms`. Keep that short for data other servers change.
+- **Limits.** The local tier holds `max_local_bytes` (64 MiB by default) and forgets the least recently used entries first. Values over `max_value_bytes` (1 MiB) and keys over `max_key_length` (1,024) are never stored, as in .NET. When nothing can be stored, because the key is too long, `max_value_bytes` is `0` or the entry turns off both tiers, the typed functions call the factory directly: no lookup, no JSON and no waiting on other callers.
+- **Not HashDoS-resistant.** Blood's `cache` package hashes keys without a seed. Build keys from values you control, such as ids, rather than raw client input.
+
+`plasma.cache.HybridCache.stats()` reports local hits, distributed hits, misses and factory runs.
+
+### The distributed tier
+
+`plasma.cache.DistributedCache` is .NET's `IDistributedCache`: bytes by key with a time to live.
+
+- `DistributedCache.None`, the default, stores nothing, so the HybridCache is local only.
+- `DistributedCache.Memory(max_bytes)` keeps the store in this process, for tests and single-process deployments.
+- `DistributedCache.Redis(plasma.cache.RedisOptions { url: "redis://cache.internal:6379/0" })` keeps it in Redis through Blood's `redis` client, with at most `max_connections` connections (16) shared by every thread. Values are written with `SET ... PX`, so Redis expires them, and tag removals are recorded in Redis so other servers see them.
+
+A distributed tier that fails answers as if the key were missing: when Redis is down, slow past `timeout_ms` (500 ms) or out of free connections, requests carry on from the local tier and the factories, and the tier is skipped for `retry_ms` (1 s) before a reconnect. Comparing tag removals across servers uses wall-clock time, so their clocks must agree. Blood's TLS is unaudited, so reach Redis over a private network rather than `rediss://`.
+
+### Output caching
+
+`plasma.cache.OutputCache(contract, options)` answers `GET` requests from the HybridCache without running the handler, and keeps the handler's `200` answers there. Policies and rules work like the rate-limit ones, by operation or route group, and a name the API doesn't have stops the server from starting:
+
+```rust
+plasma.cache.OutputCacheOptions {
+    policies: [
+        plasma.cache.OutputCachePolicy { name: "mine", duration_ms: 60_000, caller_tags: ["todos"] },
+        plasma.cache.OutputCachePolicy { name: "catalog", duration_ms: 300_000, vary_by_query: ["page"], tags: ["products"], shared: true },
+    ],
+    rules: [plasma.cache.cache_output("list", "mine"), plasma.cache.cache_output_group("/api/products", "catalog")],
+}
+```
+
+- **Private by default.** Each signed-in caller gets their own entries, keyed by the `Principal.id()` that `Authorize` puts in `plasma.authz.Caller`. A request that carries `Authorization`, `Cookie` or `X-API-Key` without an attached caller isn't cached at all. `shared: true` lets every caller share one entry, for answers that don't depend on who asks. So provide `OutputCache` before `plasma.authz.Authorize` in the `provide` list: it then sees only authorized requests, with their caller.
+- **Eviction.** `tags` label every entry of a policy, and `caller_tags: ["todos"]` labels a caller's entries `todos:` followed by their id, so a handler drops just that caller's lists after a write with `HybridCache.remove_by_tag("todos:${me.id()}")`. `HybridCache.remove_by_tag(plasma.cache.OUTPUT_TAG)` empties the output cache.
+- **What's kept.** `200` answers that don't set a cookie, don't say `Cache-Control: no-store` and fit in `max_body_bytes` (1 MiB). Kept answers get a strong `ETag` if they have none, and answers from the cache carry `Age`. Query parameters not in `vary_by_query` are ignored, and parameter order doesn't matter. `HEAD` passes through.
+- **Locking.** Concurrent requests for the same missing entry wait for one handler run, as .NET's output cache does by default.
+- `base: "policy"` applies a policy to every `GET` endpoint no rule names (.NET's `AddBasePolicy`), and `plasma.cache.no_output_cache("operation")` exempts one.
+
+### Cache headers and conditional requests
+
+- `plasma.cache.ResponseCache(contract, rules)` adds an endpoint's `Cache-Control` and `Vary` to its successful `GET` answers unless the handler set its own, like .NET's `[ResponseCache]` attribute. Provide it before `plasma.harden.SecurityHeaders`, whose `Cache-Control: no-store` default then covers only endpoints without a rule.
+- `plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {})` gives `200` answers a strong `ETag` hashed from the body when they have none, and answers `304 Not Modified` without a body when `If-None-Match` lists it (weak comparison, `*` included), or, without `If-None-Match`, when `If-Modified-Since` is no earlier than the answer's `Last-Modified`. The handler still runs, so put `OutputCache` inside it to skip that too.
+
+The to-do example uses all four. Lists are output-cached per caller and dropped on each write, single to-dos go through the HybridCache, and `/api/todos` answers carry `Cache-Control: private, no-cache` with an `ETag`, so browsers revalidate and get `304`s:
+
+```rust
+provide {
+    plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+    plasma.cache.OutputCache(contract, output_cache()),
+    plasma.authz.Authorize(contract, rules),
+    plasma.cache.ResponseCache(contract, response_caching()),
+    plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
+    ...
+    plasma.harden.SecurityHeaders(headers),
+} { ... }
+```
+
+### What caching saves
+
+[`bench/cache.sh`](../bench/cache.sh) builds the to-do example twice, as it ships and with caching off (no output cache, and a HybridCache that stores nothing), both with the rate limits raised. It fills each store to its cap of 100,000 to-dos, 1,000 for each of 100 callers, then loads one caller's requests with 64 connections. The example's store scans every to-do to list or find one, so it stands in for a slow database query. On a 4-vCPU orb (Xeon at 2.6 GHz), with the server on 2 vCPUs and `oha` on the other 2, two runs gave:
+
+| Request | Caching off, req/s | Caching on, req/s | p99 ms, off → on |
+|---|---:|---:|---:|
+| `GET /api/todos`, the caller's 1,000 to-dos | 2,624 to 2,854 | 37,019 to 37,394 | 34 to 39 → 3.2 to 3.3 |
+| The same with a current `If-None-Match` (`304`) | 2,813 to 2,870 | 66,416 to 71,867 | 37 to 39 → 1.7 to 2.0 |
+| `GET /api/todos/99500` | 6,869 to 7,389 | 104,760 to 107,802 | 14 to 15 → 1.2 to 1.3 |
+
+Every answer was the expected `200` or `304`. With caching off, a `304` saves only the body, because the handler still runs. These numbers show what a cache hit skips. A handler that is already cheap gains little, and the benchmark doesn't measure how much the cache costs it.
 
 ## Putting it together
 
@@ -408,8 +518,8 @@ Sharkbench needs its own data-source service and isn't included. `bench-server P
 
 ## Borrowed from Effect
 
-Blood's services are the same idea as Effect's layers, so three Effect patterns carry over directly: the caller as a provided service (`CurrentUser`), predefined error types for common statuses (`NotFound`, `Forbidden` and the rest), and swapping layers in tests instead of mocking. Errors and security shown in the OpenAPI document come from the `fails` rows and the authorization rules, as Effect derives them from its groups. Effect's one schema for decoding, validation and OpenAPI is `@derive(plasma.validation.Validate)`: one set of field rules checks requests and describes them.
+Blood's services are the same idea as Effect's layers, so three Effect patterns carry over directly: the caller as a provided service (`CurrentUser`), predefined error types for common statuses (`NotFound`, `Forbidden` and the rest), and swapping layers in tests instead of mocking. Errors and security shown in the OpenAPI document come from the `fails` rows and the authorization rules, as Effect derives them from its groups. Effect's one schema for decoding, validation and OpenAPI is `@derive(plasma.validation.Validate)`: one set of field rules checks requests and describes them. `plasma.cache.get_or_create` behaves like Effect's `Cache.get`: concurrent lookups of a missing key share one run of the lookup. Unlike Effect's `Cache`, a failed lookup isn't kept.
 
 ## Not yet ported
 
-Output caching, multiple authentication schemes on one API, and Server-Sent Events results come next.
+Multiple authentication schemes on one API and Server-Sent Events results come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

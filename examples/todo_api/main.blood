@@ -101,12 +101,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
         let proxy: plasma.harden.ForwardedOptions = forwarding()
         let limits: plasma.harden.RateLimitOptions = rate_limits()
-        // The store, the authenticator and the rate-limit counters are shareable, so every
-        // thread sees the same to-dos and counts against the same limits. Each thread builds
-        // its own request pipeline around them.
+        let caching: plasma.cache.HybridCacheOptions = hybrid_cache()
+        // The store, the authenticator, the rate-limit counters and the cache are shareable,
+        // so every thread sees the same to-dos, counts against the same limits and reuses the
+        // same cached answers. Each thread builds its own request pipeline around them.
         provide {
             std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer),
             plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(caching),
         } {
             plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers, redirect) }?
         }
@@ -115,6 +117,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
         plasma.authz.ConfigError { message } => .Err(message),
         plasma.harden.ConfigError { message } => .Err(message),
+        plasma.cache.ConfigError { message } => .Err(message),
         plasma.openapi.DocumentError { message } => .Err(message),
         std.Malformed { .. } => .Err("PORT must be a number"),
         std.Overflow { .. } => .Err("PORT is too large"),
@@ -127,13 +130,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
 }
 
 /// One thread of the server: its request pipeline around the shared store and authenticator.
-priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: http.CorsConfig, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: http.CorsConfig, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     try {
         provide {
             plasma.authz.Caller.Slot,
             TodosApp,
             http.Exchange.FromApp,
+            // Inside `Authorize`, so it only sees authorized requests, with their caller.
+            plasma.cache.OutputCache(contract, output_cache()),
             plasma.authz.Authorize(contract, rules),
+            plasma.cache.ResponseCache(contract, response_caching()),
+            // Outside `ResponseCache`, so a `304` keeps the `Cache-Control` it added.
+            plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
             plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
             plasma.harden.RequestTimeouts(contract, timeouts()),
             plasma.harden.RateLimit(contract, rate_limits()),
@@ -153,5 +161,6 @@ priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plas
         // `main` compiled the rules before serving, so this doesn't happen.
         plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
         plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }

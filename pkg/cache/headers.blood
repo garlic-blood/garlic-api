@@ -1,0 +1,215 @@
+/// HTTP caching between the API and its clients: [[ResponseCache]] tells clients and proxies
+/// how long they may reuse an answer (.NET's `[ResponseCache]` attribute), and
+/// [[ConditionalRequests]] answers `304 Not Modified` to a client whose copy is still current
+/// (RFC 9110 conditional requests, which .NET's response caching and output caching
+/// middleware answer for their own entries).
+namespace plasma.cache
+
+/// The `Cache-Control` and `Vary` an endpoint's successful `GET` answers carry.
+@derive(Eq, Show)
+pub struct ResponseCacheRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    /// Such as `"public, max-age=60"`, or `"private, max-age=30"` for answers that depend on
+    /// the caller, which shared caches then don't keep.
+    pub cache_control: str,
+    /// Request headers that change the answer, such as `"Accept-Language"`, or `""`.
+    pub vary: str = "",
+}
+
+/// `[ResponseCache(...)]` on the endpoint for `operation`.
+pub fn response_cache(operation: str, cache_control: str) -> ResponseCacheRule {
+    ResponseCacheRule { operation: operation.clone(), cache_control: cache_control.clone() }
+}
+
+/// `[ResponseCache(...)]` on every endpoint under the path `group`.
+pub fn response_cache_group(group: str, cache_control: str) -> ResponseCacheRule {
+    ResponseCacheRule { group: group.clone(), cache_control: cache_control.clone() }
+}
+
+/// Adds each covered endpoint's `Cache-Control` and `Vary` to its `2xx` answers to `GET` and
+/// `HEAD`, unless the handler set `Cache-Control` itself. An operation's rule beats a group's,
+/// and a longer group beats a shorter one. Provide it before `plasma.harden.SecurityHeaders`
+/// in the `provide` list, so its `no-store` default applies only to endpoints without a rule.
+/// Refuses to start on a rule naming an operation or group the API doesn't have, or an invalid
+/// header value.
+pub layer ResponseCache(contract: http.ApiContract, rules: Vec<ResponseCacheRule>): http.Exchange needs { http.Exchange } fails { ConfigError } {
+    let plan: HeaderPlan = header_plan(contract, rules)?
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let rule: Option<u64> = if meta.match_status == 200 && req.method() is .Get | .Head { header_rule(plan, req) } else { .None }
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => {
+                let .Some(i) = rule else { return http.Outcome.Reply(res) }
+                if res.status < 200 || res.status > 299 || res.header("Cache-Control") is .Some(_) { return http.Outcome.Reply(res) }
+                let r: ResponseCacheRule = plan.rules[i].clone()
+                let out: http.Response = res.with_header("Cache-Control", r.cache_control)
+                if !r.vary.is_empty() { out = with_vary(out, r.vary) }
+                http.Outcome.Reply(out)
+            },
+            other => other,
+        }
+    }
+    ..
+}
+
+/// `res` with `names` added to its `Vary`.
+priv fn with_vary(res: http.Response, names: str) -> http.Response {
+    match res.header("Vary") {
+        .Some(v) if !v.is_empty() => res.clone().with_header("Vary", "$v, $names"),
+        _ => res.clone().with_header("Vary", names),
+    }
+}
+
+/// Each endpoint's rule, worked out once at startup.
+priv struct HeaderPlan {
+    rules: Vec<ResponseCacheRule>,
+    routes: Vec<(http.Method, str)>,
+    route_rules: Vec<Option<u64>>,
+}
+
+priv fn header_plan(contract: http.ApiContract, rules: Vec<ResponseCacheRule>) -> HeaderPlan fails { ConfigError } {
+    for r in rules {
+        check_rule_names(contract, r.operation, r.group, "response cache")?
+        if r.cache_control.is_empty() || (try http.validate_header_value("Cache-Control", r.cache_control)).is_err() {
+            fail ConfigError { message: "response cache rule has an invalid Cache-Control '${r.cache_control}'" }
+        }
+        if (try http.validate_header_value("Vary", r.vary)).is_err() {
+            fail ConfigError { message: "response cache rule has an invalid Vary '${r.vary}'" }
+        }
+    }
+    let routes: Vec<(http.Method, str)> = []
+    let route_rules: Vec<Option<u64>> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        let best: Option<(u64, u64)> = .None
+        for i in 0u64..rules.len() {
+            if !rule_covers(rules[i].operation, rules[i].group, ep) { continue }
+            let rank: u64 = if rules[i].operation.is_empty() { rules[i].group.len() } else { std.u64.MAX }
+            let better: bool = match best {
+                .None => true,
+                .Some(b) => rank >= b.0,
+            }
+            if better { best = .Some((rank, i)) }
+        }
+        route_rules.push(match best {
+            .Some(b) => .Some(b.1),
+            .None => .None,
+        })
+    }
+    HeaderPlan { rules: rules.clone(), routes, route_rules }
+}
+
+priv fn header_rule(plan: HeaderPlan, req: http.Request) -> Option<u64> {
+    let .Some(i) = route_of(plan.routes, req) else { return .None }
+    plan.route_rules[i]
+}
+
+/// Limits for [[ConditionalRequests]].
+@derive(Copy)
+pub struct ConditionalOptions {
+    /// The largest body it hashes into an `ETag`. Larger answers without one go out as they are.
+    pub max_body_bytes: u64 = 1_048_576,
+}
+
+/// Answers conditional `GET` and `HEAD` requests (RFC 9110 section 13). A `200` answer without
+/// an `ETag` gets a strong one hashed from its body. When the request's `If-None-Match` lists
+/// that tag, or `*`, the client gets `304 Not Modified` with the answer's `ETag`,
+/// `Cache-Control`, `Content-Location`, `Expires` and `Vary` and no body. Without
+/// `If-None-Match`, `If-Modified-Since` is checked against the answer's `Last-Modified`. The
+/// handler still runs; put [[OutputCache]] inside this layer to skip it as well.
+pub layer ConditionalRequests(options: ConditionalOptions): http.Exchange needs { http.Exchange } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !(req.method() is .Get | .Head) { return http.Exchange.handle(meta, mut req, body) }
+        let if_none_match: Option<str> = req.header("If-None-Match")
+        let if_modified_since: Option<str> = req.header("If-Modified-Since")
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => {
+                if res.status != 200 { return http.Outcome.Reply(res) }
+                let tagged: http.Response = if res.header("ETag") is .None && !(res.body is .SizedEmpty(_)) && res.body.len() <= options.max_body_bytes {
+                    res.clone().with_header("ETag", body_etag(res.body.as_bytes()))
+                } else {
+                    res.clone()
+                }
+                if not_modified(tagged, if_none_match, if_modified_since) { http.Outcome.Reply(not_modified_answer(tagged)) } else { http.Outcome.Reply(tagged) }
+            },
+            other => other,
+        }
+    }
+    ..
+}
+
+/// Whether the client's copy of `res` is current.
+priv fn not_modified(res: http.Response, if_none_match: Option<str>, if_modified_since: Option<str>) -> bool {
+    if if_none_match is .Some(list) {
+        let .Some(etag) = res.header("ETag") else { return list.trim() == "*" }
+        return etag_listed(list, etag)
+    }
+    let .Some(since) = if_modified_since else { return false }
+    let .Some(modified) = res.header("Last-Modified") else { return false }
+    let .Some(s) = http.parse_date(since) else { return false }
+    let .Some(m) = http.parse_date(modified) else { return false }
+    std.i64.div_floor(m.ns, 1_000_000_000) <= std.i64.div_floor(s.ns, 1_000_000_000)
+}
+
+/// Whether the `If-None-Match` value `list` holds `*` or a tag equal to `etag` under the weak
+/// comparison, which ignores `W/`.
+priv fn etag_listed(list: str, etag: str) -> bool {
+    let want: str = opaque_tag(etag)
+    for item in list.split(",") {
+        let t: str = item.trim()
+        if t == "*" || (!t.is_empty() && opaque_tag(t) == want) { return true }
+    }
+    false
+}
+
+priv fn opaque_tag(tag: str) -> str {
+    if tag.starts_with("W/") { tag[2..].clone() } else { tag.clone() }
+}
+
+/// The `304` for `res`: the headers RFC 9110 section 15.4.5 asks for, and no body.
+priv fn not_modified_answer(res: http.Response) -> http.Response {
+    let out: http.Response = http.Response.empty(304)
+    for name in ["ETag", "Cache-Control", "Content-Location", "Expires", "Vary", "Age"] {
+        if res.header(name) is .Some(v) { out = out.with_header(name, v) }
+    }
+    out
+}
+
+/// Fails when a rule names an operation or group `contract` doesn't have, or both or neither.
+priv fn check_rule_names(contract: http.ApiContract, operation: str, group: str, what: str) fails { ConfigError } {
+    if operation.is_empty() == group.is_empty() {
+        fail ConfigError { message: "a $what rule names exactly one of an operation and a group" }
+    }
+    for ep in contract.endpoints {
+        if rule_covers(operation, group, ep) { return }
+    }
+    let named: str = if operation.is_empty() { "group '$group'" } else { "operation '$operation'" }
+    fail ConfigError { message: "$what rule names $named, which ${contract.name} doesn't have" }
+}
+
+/// Whether a rule naming `operation` or `group` covers `ep`. A group covers the endpoints at
+/// or below its path, on segment boundaries.
+priv fn rule_covers(operation: str, group: str, ep: http.EndpointContract) -> bool {
+    if !operation.is_empty() { return operation == ep.operation }
+    let g: str = if group.len() > 1 && group.ends_with("/") { group[..group.len() - 1].clone() } else { group.clone() }
+    if g == "/" || g.is_empty() { return true }
+    ep.path == g || ep.path.starts_with("$g/")
+}
+
+/// The index of the matched route of `req` in `routes`. A `HEAD` request uses its `GET` route.
+priv fn route_of(routes: Vec<(http.Method, str)>, req: http.Request) -> Option<u64> {
+    let .Some(path) = req.route_pattern() else { return .None }
+    let method: http.Method = req.method()
+    for i in 0u64..routes.len() {
+        if routes[i].0 == method && routes[i].1 == path { return .Some(i) }
+    }
+    if method is .Head {
+        for i in 0u64..routes.len() {
+            if routes[i].0 is .Get && routes[i].1 == path { return .Some(i) }
+        }
+    }
+    .None
+}

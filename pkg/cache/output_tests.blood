@@ -1,0 +1,225 @@
+namespace plasma.cache
+
+@derive(http.Api)
+@http.Api(prefix: "/v1")
+priv service Shop {
+    @http.get(path: "/products", public: true)
+    @http.query_params(page, sort)
+    fn products(page: Option<u64>, sort: Option<str>) -> str
+
+    @http.get(path: "/me")
+    fn me() -> str fails { http.Answered }
+
+    @http.post(path: "/products")
+    fn add() -> str
+
+    @http.get(path: "/cookie", public: true)
+    fn cookie() -> http.With<str>
+
+    @http.get(path: "/nostore", public: true)
+    fn nostore() -> http.With<str>
+
+    @http.get(path: "/big", public: true)
+    fn big() -> str
+
+    @http.get(path: "/missing", public: true)
+    fn missing() -> str fails { http.Answered }
+
+    @http.get(path: "/live", public: true)
+    fn live() -> str
+
+    @http.post(path: "/me/forget")
+    fn forget() -> str fails { http.Answered }
+}
+
+/// Counts handler runs, so a test can tell a cached answer from a fresh one.
+priv shareable service Counter {
+    fn next() -> u64
+}
+
+priv layer Counter.Live: Counter {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn next() -> u64 { n.fetch_add(1, .AcqRel) + 1 }
+}
+
+priv layer ShopLive: Shop needs { Counter, HybridCache, plasma.authz.Caller } {
+    fn products(page: Option<u64>, sort: Option<str>) -> str { "products page=${page ?? 1} sort=${sort ?? "-"} run=${Counter.next()}" }
+    fn me() -> str fails { http.Answered } { "${signed_in()?.subject} run=${Counter.next()}" }
+    fn add() -> str {
+        HybridCache.remove_by_tag("products")
+        "added run=${Counter.next()}"
+    }
+    fn cookie() -> http.With<str> { http.With.ok("cookie run=${Counter.next()}").with_header("Set-Cookie", "session=1") }
+    fn nostore() -> http.With<str> { http.With.ok("nostore run=${Counter.next()}").with_header("Cache-Control", "no-store") }
+    fn big() -> str { "${std.text.repeat("b", 300)} run=${Counter.next()}" }
+    fn missing() -> str fails { http.Answered } {
+        let _ = Counter.next()
+        fail http.Answered { answer: http.Response.status_problem(404) }
+    }
+    fn live() -> str { "live run=${Counter.next()}" }
+    fn forget() -> str fails { http.Answered } {
+        let me: plasma.core.Principal = signed_in()?
+        HybridCache.remove_by_tag("mine:${me.id()}")
+        "forgot run=${Counter.next()}"
+    }
+}
+
+/// The caller [[SignIn]] put in `plasma.authz.Caller`, or a `401`.
+priv fn signed_in() -> plasma.core.Principal needs { plasma.authz.Caller } fails { http.Answered } {
+    let .Some(p) = plasma.authz.Caller.find() else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+    p
+}
+
+/// Signs the request in as the subject in `X-User`, handing the caller over through
+/// `plasma.authz.Caller` the way `plasma.authz.Authorize` does.
+priv layer SignIn: http.Exchange needs { http.Exchange, plasma.authz.Caller } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let caller: Option<plasma.core.Principal> = match req.header("X-User") {
+            .Some(u) => .Some(plasma.core.Principal { subject: u, scheme: "Test" }),
+            .None => .None,
+        }
+        plasma.authz.Caller.set(caller)
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        plasma.authz.Caller.set(.None)
+        out
+    }
+    ..
+}
+
+priv fn shop_cache() -> OutputCacheOptions {
+    OutputCacheOptions {
+        policies: [
+            OutputCachePolicy { name: "catalog", duration_ms: 10_000, vary_by_query: ["page", "sort"], tags: ["products"], shared: true },
+            OutputCachePolicy { name: "short", duration_ms: 1_000, caller_tags: ["mine"] },
+        ],
+        rules: [cache_output("products", "catalog"), no_output_cache("live")],
+        base: "short",
+        max_body_bytes: 256,
+    }
+}
+
+priv fn local() -> HybridCacheOptions { HybridCacheOptions { max_local_bytes: 1_048_576 } }
+
+/// The body of the answer to `req`, and whether it came from the cache, as `"... (cached)"`.
+priv fn fetch(srv: http.TestServer, req: http.TestReq) -> str needs { http.Exchange } {
+    let res: http.TestRes = srv.call(req)
+    let body: str = res.body_text() ?? "?"
+    if res.status != 200 { return "${res.status} $body" }
+    if res.has_header("Age") { "$body (cached)" } else { body }
+}
+
+
+test "a covered GET is answered from the cache, once per value of the query it varies by" {
+    let opts: OutputCacheOptions = shop_cache()
+    let hy: HybridCacheOptions = local()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert fetch(srv, http.TestReq.get("/v1/products?page=1&utm=a")) == "products page=1 sort=- run=1"
+        assert fetch(srv, http.TestReq.get("/v1/products?page=1&utm=b")) == "products page=1 sort=- run=1 (cached)"
+        assert fetch(srv, http.TestReq.get("/v1/products?page=2")) == "products page=2 sort=- run=2"
+        assert fetch(srv, http.TestReq.get("/v1/products?sort=new&page=2")) == "products page=2 sort=new run=3"
+        assert fetch(srv, http.TestReq.get("/v1/products?page=2&sort=new")) == "products page=2 sort=new run=3 (cached)"
+        // A shared policy serves signed-in callers the same entry.
+        assert fetch(srv, http.TestReq.get("/v1/products?page=1").header("X-User", "ada")) == "products page=1 sort=- run=1 (cached)"
+        std.sim.ClockCtrl.advance(10_001 * MS)
+        assert fetch(srv, http.TestReq.get("/v1/products?page=1")) == "products page=1 sort=- run=4"
+    }
+}
+
+test "each caller gets their own entries, and credentials without a caller are never cached" {
+    let opts: OutputCacheOptions = shop_cache()
+    let hy: HybridCacheOptions = local()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "ada")) == "ada run=1"
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "ada")) == "ada run=1 (cached)"
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "bob")) == "bob run=2"
+        // The base policy covers `/live` only through `no_output_cache`'s absence; it's exempt.
+        assert fetch(srv, http.TestReq.get("/v1/live").header("X-User", "ada")) == "live run=3"
+        assert fetch(srv, http.TestReq.get("/v1/live").header("X-User", "ada")) == "live run=4"
+        // Anonymous requests share the base policy's entry, unless they carry credentials that
+        // no middleware turned into a caller.
+        assert fetch(srv, http.TestReq.get("/v1/big")) == "${std.text.repeat("b", 300)} run=5"
+        assert fetch(srv, http.TestReq.get("/v1/cookie").header("Authorization", "Bearer x")) == "cookie run=6"
+    }
+}
+
+test "a caller tag removes one caller's entries and leaves everyone else's" {
+    let opts: OutputCacheOptions = shop_cache()
+    let hy: HybridCacheOptions = local()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "ada")) == "ada run=1"
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "bob")) == "bob run=2"
+        assert fetch(srv, http.TestReq.post("/v1/me/forget").header("X-User", "ada")) == "forgot run=3"
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "ada")) == "ada run=4"
+        assert fetch(srv, http.TestReq.get("/v1/me").header("X-User", "bob")) == "bob run=2 (cached)"
+    }
+}
+
+test "answers that set cookies, say no-store, fail or are too large are sent but not kept" {
+    let opts: OutputCacheOptions = shop_cache()
+    let hy: HybridCacheOptions = local()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert fetch(srv, http.TestReq.get("/v1/cookie")) == "cookie run=1"
+        assert fetch(srv, http.TestReq.get("/v1/cookie")) == "cookie run=2"
+        assert fetch(srv, http.TestReq.get("/v1/nostore")) == "nostore run=3"
+        assert fetch(srv, http.TestReq.get("/v1/nostore")) == "nostore run=4"
+        assert fetch(srv, http.TestReq.get("/v1/big")).ends_with("run=5")
+        assert fetch(srv, http.TestReq.get("/v1/big")).ends_with("run=6")
+        assert srv.call(http.TestReq.get("/v1/missing")).status == 404
+        assert srv.call(http.TestReq.get("/v1/missing")).status == 404
+        assert fetch(srv, http.TestReq.get("/v1/live")) == "live run=9"
+    }
+}
+
+test "a kept answer carries a strong ETag, and removing its tag makes the next request run the handler" {
+    let opts: OutputCacheOptions = shop_cache()
+    let hy: HybridCacheOptions = local()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let first: http.TestRes = srv.call(http.TestReq.get("/v1/products"))
+        let again: http.TestRes = srv.call(http.TestReq.get("/v1/products"))
+        assert first.header("ETag") == again.header("ETag")
+        assert first.header("ETag") == .Some(body_etag(std.bytes.of_str("products page=1 sort=- run=1")))
+        assert first.header("Content-Type") == again.header("Content-Type")
+        assert fetch(srv, http.TestReq.post("/v1/products")) == "added run=2"
+        assert fetch(srv, http.TestReq.get("/v1/products")) == "products page=1 sort=- run=3"
+    }
+}
+
+test "the output cache refuses to start on rules it can't apply" {
+    let contract: http.ApiContract = Shop.Http.contract()
+    let catalog: OutputCachePolicy = OutputCachePolicy { name: "catalog" }
+    let bad: Vec<(OutputCacheOptions, str)> = [
+        (OutputCacheOptions { policies: [catalog.clone()], rules: [cache_output("prodcts", "catalog")] }, "output cache rule names operation 'prodcts', which Shop doesn't have"),
+        (OutputCacheOptions { policies: [catalog.clone()], rules: [cache_output("products", "catalgo")] }, "no output cache policy is named 'catalgo'"),
+        (OutputCacheOptions { policies: [catalog.clone()], rules: [cache_output("add", "catalog")] }, "output cache rule covers add, which isn't a GET endpoint"),
+        (OutputCacheOptions { policies: [catalog.clone(), catalog.clone()] }, "two output cache policies are named 'catalog'"),
+        (OutputCacheOptions { policies: [OutputCachePolicy { name: "zero", duration_ms: 0 }] }, "output cache policy 'zero' needs duration_ms above 0"),
+    ]
+    for (options, want) in bad {
+        let planned: Result<OutputPlan, ConfigError> = try output_plan(contract, options)
+        match planned {
+            .Err(e) => assert e.message == want,
+            .Ok(_) => assert false,
+        }
+    }
+}

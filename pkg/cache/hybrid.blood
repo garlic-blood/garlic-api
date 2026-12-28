@@ -1,0 +1,483 @@
+/// [[HybridCache]], after .NET's `HybridCache`: values live in this process's memory, the local
+/// tier, and in a [[DistributedCache]] every server shares, the distributed tier. Concurrent
+/// requests for a missing key, on any server thread, wait for one of them to make the value
+/// (stampede protection), and [[HybridCache.remove_by_tag]] removes every entry carrying a tag.
+///
+/// Handlers use the typed functions [[get_or_create]], [[try_get_or_create]], [[get]] and
+/// [[set]], which store values as JSON, like .NET's default serializer. The service itself
+/// stores bytes, so [[OutputCache]] keeps whole responses in it too.
+namespace plasma.cache
+
+/// How long one entry lives and what it is tagged with (.NET's `HybridCacheEntryOptions`).
+@derive(Eq, Show)
+pub struct EntryOptions {
+    /// How long the entry lives (.NET's `Expiration`): in the distributed tier, and at most
+    /// this long locally. Cut to [[HybridCacheOptions.max_expiration_ms]].
+    pub expiration_ms: u64 = 300_000,
+    /// How long it lives in this process (.NET's `LocalCacheExpiration`). `0` means
+    /// `expiration_ms`, and a longer time is cut to it. Another server's removal reaches this
+    /// process's copy only when it expires, so keep this short when values change elsewhere.
+    pub local_expiration_ms: u64 = 0,
+    /// Tags [[HybridCache.remove_by_tag]] removes it by.
+    pub tags: Vec<str> = [],
+    /// Keep it in this process's memory (.NET's `DisableLocalCache`, inverted).
+    pub local: bool = true,
+    /// Keep it in the [[DistributedCache]] (.NET's `DisableDistributedCache`, inverted).
+    pub distributed: bool = true,
+}
+
+/// The limits of a [[HybridCache.Memory]] (.NET's `HybridCacheOptions`).
+@derive(Eq, Show)
+pub struct HybridCacheOptions {
+    /// The most bytes of keys and values the local tier holds. The least recently used entries
+    /// go first.
+    pub max_local_bytes: u64 = 67_108_864,
+    /// The largest value stored (.NET's `MaximumPayloadBytes`). A larger value is returned to
+    /// its caller but not stored.
+    pub max_value_bytes: u64 = 1_048_576,
+    /// The longest key (.NET's `MaximumKeyLength`). Longer keys skip the cache: every call
+    /// makes its own value.
+    pub max_key_length: u64 = 1024,
+    /// The longest any entry lives. Tag removals are kept in the distributed tier this long, so
+    /// they outlive every entry they remove.
+    pub max_expiration_ms: u64 = 86_400_000,
+    /// Prepended to every key and tag in the distributed tier, so several apps can share one
+    /// store.
+    pub key_prefix: str = "plasma:",
+    /// The most tags whose removals the local tier remembers. Past it, a tag removal removes
+    /// every local entry instead.
+    pub max_tags: u64 = 10_000,
+}
+
+/// A cache configuration that can't work.
+@derive(Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// What a [[HybridCache]] has done since it started.
+@derive(Copy, Eq, Show)
+pub struct HybridStats {
+    /// Values found in this process's memory.
+    pub local_hits: u64 = 0,
+    /// Values found in the distributed tier, then kept locally.
+    pub distributed_hits: u64 = 0,
+    /// Values found in neither.
+    pub misses: u64 = 0,
+    /// Values made by a factory. Below `misses` when concurrent callers shared one.
+    pub creates: u64 = 0,
+}
+
+/// A two-tier cache shared by every server thread. Provide one [[HybridCache.Memory]] for the
+/// whole process, around `plasma.host.serve_parallel`, like `plasma.harden.RateLimitStore`.
+pub shareable service HybridCache {
+    /// The bytes stored for `key`, or else the ones `make` returns, which it then stores under
+    /// `options`. Callers asking for the same missing key at once, on any thread, wait for one
+    /// `make` and share its value. When `make` returns `.None`, nothing is stored and its
+    /// waiting callers get `.None` too.
+    fn get_or_create_bytes(key: str, options: EntryOptions, make: () -> Option<Vec<u8>>) -> Option<Vec<u8>> from {}
+
+    /// Whether a value for `key` under `options` would be stored anywhere. When it wouldn't,
+    /// [[get_or_create]] and [[try_get_or_create]] call their factory directly, with no JSON and
+    /// no waiting on other callers.
+    fn stores(key: str, options: EntryOptions) -> bool
+
+    /// The bytes stored for `key`, from either tier.
+    fn get_bytes(key: str) -> Option<Vec<u8>>
+
+    /// Stores `value` for `key` in the tiers `options` names, replacing what was there.
+    fn set_bytes(key: str, value: Vec<u8>, options: EntryOptions)
+
+    /// Removes `key` from both tiers. Other servers' local copies stay until they expire.
+    fn remove(key: str)
+
+    /// Removes every entry tagged `tag`, or every entry for `"*"`, as .NET's `RemoveByTagAsync`.
+    /// Entries aren't deleted one by one: an entry stored before its tag's removal counts as
+    /// missing from then on, in this process at once and on other servers once their local
+    /// copies expire.
+    fn remove_by_tag(tag: str)
+
+    fn stats() -> HybridStats
+}
+
+/// The value for `key`, or `make()`'s, stored as JSON under `options` (.NET's
+/// `GetOrCreateAsync`). Concurrent callers for the same key wait for one `make()`. A stored
+/// value that no longer decodes as `T` counts as missing.
+pub fn get_or_create<T: std.Json>(key: str, options: EntryOptions, make: () -> T) -> T needs { HybridCache } {
+    if !HybridCache.stores(key, options) { return make() }
+    let stored: Option<Vec<u8>> = HybridCache.get_or_create_bytes(key, options) { => .Some(std.bytes.of_str(std.json.encode(make()))) }
+    if stored is .Some(bytes) {
+        if decode<T>(bytes) is .Some(v) { return v }
+    }
+    // Only a value stored by older code gets here: replace it.
+    let made: T = make()
+    HybridCache.set_bytes(key, std.bytes.of_str(std.json.encode(made)), options)
+    made
+}
+
+/// [[get_or_create]] for a `make` that can fail. A failure is returned to its caller and
+/// nothing is stored. Callers that were waiting for it then run `make` themselves.
+pub fn try_get_or_create<T: std.Json, F: std.Portable + std.Clone>(key: str, options: EntryOptions, make: () -> Result<T, F>) -> Result<T, F> needs { HybridCache } {
+    if !HybridCache.stores(key, options) { return make() }
+    let failure: std.sync.Mutex<Option<F>> = std.sync.Mutex.new<Option<F>>(.None)
+    let stored: Option<Vec<u8>> = fly(key, options, make, failure)
+    let failed: Option<F> = std.sync.Mutex.into_inner(move failure)
+    if failed is .Some(e) { return .Err(e) }
+    if stored is .Some(bytes) {
+        if decode<T>(bytes) is .Some(v) { return .Ok(v) }
+    }
+    // Another caller's `make` failed, or the stored value no longer decodes: make our own.
+    let ours: Result<T, F> = make()
+    if ours is .Ok(v) { HybridCache.set_bytes(key, std.bytes.of_str(std.json.encode(v)), options) }
+    ours
+}
+
+/// [[HybridCache.get_or_create_bytes]] with `make`'s value as JSON, keeping its failure in
+/// `failure`.
+priv fn fly<T: std.Json, F: std.Portable + std.Clone>(key: str, options: EntryOptions, make: () -> Result<T, F>, failure: std.sync.Mutex<Option<F>>) -> Option<Vec<u8>> needs { HybridCache } {
+    HybridCache.get_or_create_bytes(key, options) {
+        match make() {
+            .Ok(v) => .Some(std.bytes.of_str(std.json.encode(v))),
+            .Err(e) => {
+                keep_failure(failure, e)
+                .None
+            },
+        }
+    }
+}
+
+/// The value stored for `key`, if there is one and it decodes as `T`.
+pub fn get<T: std.Json>(key: str) -> Option<T> needs { HybridCache } {
+    let .Some(bytes) = HybridCache.get_bytes(key) else { return .None }
+    decode<T>(bytes)
+}
+
+/// Stores `value` for `key` as JSON (.NET's `SetAsync`).
+pub fn set<T: std.Json>(key: str, value: T, options: EntryOptions) needs { HybridCache } {
+    HybridCache.set_bytes(key, std.bytes.of_str(std.json.encode(value)), options)
+}
+
+priv fn keep_failure<F: std.Portable + std.Clone>(failure: std.sync.Mutex<Option<F>>, e: F) {
+    std.sync.Mutex.with<Option<F>, ()>(failure, |mut f: Option<F>| { f = .Some(e.clone()) })
+}
+
+/// `v`, copied so that it no longer borrows from the factory that made it.
+priv fn owned(v: Option<Vec<u8>>) -> Option<Vec<u8>> { v.clone() }
+
+priv fn decode<T: std.Json>(bytes: Vec<u8>) -> Option<T> {
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    let .Ok(t) = text else { return .None }
+    let decoded: Result<T, std.json.Bad> = try std.json.decode<T>(t)
+    decoded.ok()
+}
+
+/// A value in the local tier. `stamp` orders it against tag removals.
+priv struct Local {
+    value: Vec<u8>,
+    stamp: u64,
+    tags: Vec<str>,
+}
+
+/// Tag removals the local tier has seen, by the stamp they happened at.
+priv struct TagLog {
+    tags: Map<str, u64> = Map.new<str, u64>(),
+    /// The last `"*"` removal, or the last time the log overflowed.
+    all: u64 = 0,
+}
+
+/// What a flight returns when its `make` returned `.None`.
+@derive(Copy, Show)
+priv struct NoValue {}
+
+priv const LOCAL_SHARDS: u64 = 16
+
+/// Keys, values and bookkeeping per local entry, counted against `max_local_bytes`.
+priv const ENTRY_OVERHEAD: u64 = 96
+
+/// The HybridCache: a local tier in memory, shared by every thread, in front of the provided
+/// [[DistributedCache]], which defaults to none. Values the local tier keeps go first in
+/// least-recently-used order once it holds `options.max_local_bytes`.
+pub layer HybridCache.Memory(options: HybridCacheOptions): HybridCache needs { DistributedCache, std.sys.Clock } fails { ConfigError } {
+    let t: Tiers = new_tiers(options)?
+    defer close_tiers(move t)
+
+    fn get_or_create_bytes(key: str, entry: EntryOptions, make: () -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        // Nothing would be stored, so there is nothing to look up or share: make the value.
+        if !keeps(options, key, entry) { return owned(make()) }
+        if find(t, options, key, entry) is .Some(v) { return .Some(v) }
+        let flown: Result<Result<Vec<u8>, NoValue>, std.tasks.Cancelled> = try t.flights.run_cloned(key.clone()) {
+            // A flight for this key may have finished between the lookup and this one starting.
+            match find(t, options, key, entry) {
+                .Some(v) => .Ok(v),
+                .None => {
+                    let _ = t.misses.fetch_add(1, .Relaxed)
+                    match make() {
+                        .Some(v) => {
+                            let _ = t.creates.fetch_add(1, .Relaxed)
+                            store(t, options, key, v, entry)
+                            .Ok(v)
+                        },
+                        .None => .Err(NoValue {}),
+                    }
+                },
+            }
+        }
+        match move flown {
+            .Ok(.Ok(v)) => .Some(v),
+            .Ok(.Err(_)) => .None,
+            // The wait was cancelled: make the value without the cache.
+            .Err(_) => owned(make()),
+        }
+    }
+
+    fn stores(key: str, entry: EntryOptions) -> bool { keeps(options, key, entry) }
+
+    fn get_bytes(key: str) -> Option<Vec<u8>> {
+        if key.len() > options.max_key_length { return .None }
+        find(t, options, key, EntryOptions {})
+    }
+
+    fn set_bytes(key: str, value: Vec<u8>, entry: EntryOptions) {
+        if key.len() > options.max_key_length { return }
+        store(t, options, key, value, entry)
+    }
+
+    fn remove(key: str) {
+        local_remove(t, key)
+        DistributedCache.remove("${options.key_prefix}$key")
+    }
+
+    fn remove_by_tag(tag: str) {
+        let stamp: u64 = next_stamp(t)
+        let max_tags: u64 = options.max_tags
+        std.sync.Mutex.with<TagLog, ()>(t.log, |mut l: TagLog| {
+            if tag == "*" || l.tags.len() >= max_tags {
+                l.all = stamp
+                l.tags = Map.new<str, u64>()
+            }
+            if tag != "*" { let _ = l.tags.put(tag.clone(), stamp) }
+        })
+        t.last_removal.store(stamp, .SeqCst)
+        let wall: i64 = std.time.wall_ns()
+        DistributedCache.set(tag_key(options, tag), std.bytes.of_str("$wall"), options.max_expiration_ms)
+    }
+
+    fn stats() -> HybridStats {
+        HybridStats {
+            local_hits: t.local_hits.load(.Relaxed),
+            distributed_hits: t.distributed_hits.load(.Relaxed),
+            misses: t.misses.load(.Relaxed),
+            creates: t.creates.load(.Relaxed),
+        }
+    }
+}
+
+/// The state of a [[HybridCache.Memory]], shared by every thread that uses it.
+priv struct Tiers {
+    local: cache.ShardedCache<str, Local>,
+    flights: std.sync.SingleFlight<str, Vec<u8>, NoValue>,
+    log: std.sync.Mutex<TagLog>,
+    /// Stamps entries and tag removals in the order they happen.
+    clock: std.sync.Atomic<u64>,
+    /// The stamp of the latest tag removal: entries stored after it skip the tag check.
+    last_removal: std.sync.Atomic<u64>,
+    local_hits: std.sync.Atomic<u64>,
+    distributed_hits: std.sync.Atomic<u64>,
+    misses: std.sync.Atomic<u64>,
+    creates: std.sync.Atomic<u64>,
+}
+
+priv fn new_tiers(options: HybridCacheOptions) -> Tiers fails { ConfigError } {
+    Tiers {
+        local: new_local(options)?,
+        flights: std.sync.SingleFlight.new<str, Vec<u8>, NoValue>(),
+        log: std.sync.Mutex.new(TagLog {}),
+        clock: std.sync.Atomic.new<u64>(0),
+        last_removal: std.sync.Atomic.new<u64>(0),
+        local_hits: std.sync.Atomic.new<u64>(0),
+        distributed_hits: std.sync.Atomic.new<u64>(0),
+        misses: std.sync.Atomic.new<u64>(0),
+        creates: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn close_tiers(move t: Tiers) {
+    let Tiers { local, flights, log, .. } = move t
+    local.close()
+    flights.release()
+    let _ = std.sync.Mutex.into_inner(move log)
+}
+
+priv fn next_stamp(t: Tiers) -> u64 { t.clock.fetch_add(1, .SeqCst) + 1 }
+
+/// The value for `key` from the tiers `entry` allows, copying a distributed hit into the local
+/// tier.
+priv fn find(t: Tiers, options: HybridCacheOptions, key: str, entry: EntryOptions) -> Option<Vec<u8>> needs { DistributedCache, std.sys.Clock } {
+    if entry.local {
+        if local_find(t, key) is .Some(v) {
+            let _ = t.local_hits.fetch_add(1, .Relaxed)
+            return .Some(v)
+        }
+    }
+    if !entry.distributed { return .None }
+    let .Some(raw) = DistributedCache.get("${options.key_prefix}$key") else { return .None }
+    let .Some(rec) = decode_record(raw) else { return .None }
+    if removed_remotely(options, rec) { return .None }
+    let _ = t.distributed_hits.fetch_add(1, .Relaxed)
+    if entry.local { keep_local(t, options, key, rec.value, rec.tags, entry) }
+    .Some(rec.value)
+}
+
+/// The local value for `key`, unless it expired or a tag removal came after it.
+priv fn local_find(t: Tiers, key: str) -> Option<Vec<u8>> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let removed_at: u64 = t.last_removal.load(.SeqCst)
+    // The value, and whether a tag removal may have happened since it was stored.
+    let hit: Option<(Vec<u8>, bool)> = std.sync.Mutex.with(t.local.shard_for_str(key), |mut s: cache.Cache<str, Local>| -> Option<(Vec<u8>, bool)> {
+        s.with_get_mut_at(key, now, |mut e: Local| -> (Vec<u8>, bool) { (e.value.clone(), e.stamp <= removed_at) })
+    })
+    let .Some((value, check)) = hit else { return .None }
+    if !check { return .Some(value) }
+    let entry: Option<Local> = std.sync.Mutex.with(t.local.shard_for_str(key), |mut s: cache.Cache<str, Local>| -> Option<Local> { s.peek_at(key, now) })
+    let .Some(e) = entry else { return .None }
+    let stale: bool = std.sync.Mutex.with(t.log, |mut l: TagLog| -> bool { removed_locally(l, e) })
+    if stale {
+        local_remove(t, key)
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn local_remove(t: Tiers, key: str) {
+    let _ = std.sync.Mutex.with(t.local.shard_for_str(key), |mut s: cache.Cache<str, Local>| -> Option<Local> { s.remove(key) })
+}
+
+priv fn store(t: Tiers, options: HybridCacheOptions, key: str, value: Vec<u8>, entry: EntryOptions) needs { DistributedCache, std.sys.Clock } {
+    if value.len() > options.max_value_bytes { return }
+    if entry.local { keep_local(t, options, key, value, entry.tags, entry) }
+    if entry.distributed {
+        let wall: i64 = std.time.wall_ns()
+        DistributedCache.set("${options.key_prefix}$key", encode_record(value, wall, entry.tags), expiration_ms(options, entry))
+    }
+}
+
+priv fn keep_local(t: Tiers, options: HybridCacheOptions, key: str, value: Vec<u8>, tags: Vec<str>, entry: EntryOptions) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let ttl_ns: u64 = std.u64.saturating_mul(local_expiration_ms(options, entry), 1_000_000)
+    let weight: u64 = key.len() + value.len() + ENTRY_OVERHEAD
+    let e: Local = Local { value: value.clone(), stamp: next_stamp(t), tags: tags.clone() }
+    let _ = std.sync.Mutex.with(t.local.shard_for_str(key), |mut s: cache.Cache<str, Local>| -> Option<Local> {
+        s.put_weighted_with_ttl(key.clone(), move e, weight, ttl_ns, now)
+    })
+}
+
+/// Whether a removal of one of `rec`'s tags, on any server, came after `rec` was stored.
+priv fn removed_remotely(options: HybridCacheOptions, rec: Record) -> bool needs { DistributedCache } {
+    let keys: Vec<str> = [tag_key(options, "*")]
+    for tag in rec.tags { keys.push(tag_key(options, tag)) }
+    for found in DistributedCache.get_many(keys) {
+        let .Some(raw) = found else { continue }
+        let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+        let .Ok(at) = text else { continue }
+        if (std.num.parse_i64(at) ?? std.i64.MIN) >= rec.stored_wall_ns { return true }
+    }
+    false
+}
+
+/// Whether a tag removal recorded in `l` came after `e` was stored.
+priv fn removed_locally(l: TagLog, e: Local) -> bool {
+    if e.stamp <= l.all { return true }
+    for t in e.tags {
+        if l.tags.get_cloned_str(t) is .Some(at) && at >= e.stamp { return true }
+    }
+    false
+}
+
+priv fn new_local(options: HybridCacheOptions) -> cache.ShardedCache<str, Local> fails { ConfigError } {
+    if options.max_local_bytes < LOCAL_SHARDS * 1024 {
+        fail ConfigError { message: "a hybrid cache needs max_local_bytes of at least ${LOCAL_SHARDS * 1024}" }
+    }
+    if options.max_expiration_ms == 0 { fail ConfigError { message: "a hybrid cache needs max_expiration_ms above 0" } }
+    let made: Result<cache.ShardedCache<str, Local>, cache.Error> = try cache.ShardedCache.new<str, Local>(cache.Config { max_weight: options.max_local_bytes }, LOCAL_SHARDS)
+    match move made {
+        .Ok(c) => c,
+        .Err(_) => fail ConfigError { message: "a hybrid cache can't hold ${options.max_local_bytes} bytes" },
+    }
+}
+
+priv fn close_local(move c: cache.ShardedCache<str, Local>) { c.close() }
+
+priv fn release_flights(move f: std.sync.SingleFlight<str, Vec<u8>, NoValue>) { f.release() }
+
+/// Whether a value for `key` under `entry` can be kept anywhere.
+priv fn keeps(options: HybridCacheOptions, key: str, entry: EntryOptions) -> bool {
+    key.len() <= options.max_key_length && options.max_value_bytes > 0 && (entry.local || entry.distributed)
+}
+
+/// How long `entry` lives in the distributed tier.
+priv fn expiration_ms(options: HybridCacheOptions, entry: EntryOptions) -> u64 {
+    std.num.max(std.num.min(entry.expiration_ms, options.max_expiration_ms), 1)
+}
+
+/// How long `entry` lives in the local tier: never longer than in the distributed one.
+priv fn local_expiration_ms(options: HybridCacheOptions, entry: EntryOptions) -> u64 {
+    let whole: u64 = expiration_ms(options, entry)
+    if entry.local_expiration_ms == 0 { whole } else { std.num.min(entry.local_expiration_ms, whole) }
+}
+
+priv fn tag_key(options: HybridCacheOptions, tag: str) -> str { "${options.key_prefix}tag:$tag" }
+
+/// An entry as the distributed tier stores it: when it was stored, its tags and its value.
+priv struct Record {
+    stored_wall_ns: i64,
+    tags: Vec<str>,
+    value: Vec<u8>,
+}
+
+/// The record's format: `PHC1`, the wall-clock nanoseconds it was stored at (8 bytes), the
+/// tag count (4 bytes), each tag as a 4-byte length and its bytes, then the value. Integers
+/// are little-endian.
+priv const RECORD_MAGIC: str = "PHC1"
+
+priv fn encode_record(value: Vec<u8>, stored_wall_ns: i64, tags: Vec<str>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len() + 32)
+    b.push_str(RECORD_MAGIC)
+    b.push_u64_le(stored_wall_ns.to_u64())
+    b.push_u32_le(tags.len().to_u32())
+    for t in tags {
+        b.push_u32_le(t.len().to_u32())
+        b.push_str(t)
+    }
+    b.push_bytes(value)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The record in `raw`, or `.None` when it isn't one, which then counts as a miss.
+priv fn decode_record(raw: Vec<u8>) -> Option<Record> {
+    let n: u64 = raw.len()
+    if n < 16 || (std.text.from_utf8_slice(raw[0..4]) ?? "") != RECORD_MAGIC { return .None }
+    let stored: u64 = read_le(raw, 4, 8)
+    let count: u64 = read_le(raw, 12, 4)
+    let tags: Vec<str> = []
+    let at: u64 = 16
+    for _ in 0u64..count {
+        if at + 4 > n { return .None }
+        let len: u64 = read_le(raw, at, 4)
+        at += 4
+        if at + len > n { return .None }
+        let tag: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw[at..at + len])
+        let .Ok(t) = tag else { return .None }
+        tags.push(t)
+        at += len
+    }
+    .Some(Record { stored_wall_ns: stored.to_i64(), tags, value: raw.slice(at, n) })
+}
+
+/// The `width`-byte little-endian integer at `at` in `raw`, which must hold it.
+priv fn read_le(raw: Vec<u8>, at: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0u64..width {
+        v = v | (raw[at + i].to_u64() << (8 * i))
+    }
+    v
+}

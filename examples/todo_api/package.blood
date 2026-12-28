@@ -10,6 +10,7 @@ Package {
         Dep { name: "plasma.authz", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "plasma.openapi", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "plasma.harden", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.cache", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jwt", source: .Blood }
     ]

@@ -1,0 +1,369 @@
+/// [[OutputCache]], after .NET's `AddOutputCache` and `CacheOutput`: whole `GET` responses,
+/// kept in the [[HybridCache]] and answered from it without running the handler. Rules attach
+/// named policies to endpoints the way `plasma.harden.RateLimit` rules do: by the
+/// `@derive(http.Api)` operation, or by a route group.
+///
+/// Entries are private to their caller unless a policy says `shared`: the key includes the
+/// `plasma.core.Principal.id()` that `plasma.authz.Authorize` put in `plasma.authz.Caller`, and a request with
+/// credentials but no attached caller is never cached. So provide [[OutputCache]] before
+/// `plasma.authz.Authorize` in the `provide` list, where it sees only authorized requests.
+namespace plasma.cache
+
+/// A named output-caching policy (.NET's `AddPolicy` with `Expire`, `SetVaryByQuery`,
+/// `SetVaryByHeader` and `Tag`).
+@derive(Eq, Show)
+pub struct OutputCachePolicy {
+    pub name: str,
+    /// How long a response is reused.
+    pub duration_ms: u64 = 60_000,
+    /// Query parameters whose values get their own entries, or `["*"]` for all of them. Others
+    /// are ignored, so `?utm_source=` doesn't defeat the cache.
+    pub vary_by_query: Vec<str> = [],
+    /// Request headers whose values get their own entries, such as `Accept-Language`.
+    pub vary_by_header: Vec<str> = [],
+    /// Tags for [[HybridCache.remove_by_tag]]. Every entry also carries [[OUTPUT_TAG]].
+    pub tags: Vec<str> = [],
+    /// Tags made per caller: `"todos"` tags a signed-in caller's entries
+    /// `"todos:" + Principal.id()`, so a handler can remove just that caller's entries after
+    /// they change something.
+    pub caller_tags: Vec<str> = [],
+    /// Whether every caller shares one entry. Only for responses that don't depend on who asks.
+    pub shared: bool = false,
+    /// Keep entries in the [[DistributedCache]] too, so every server reuses them.
+    pub distributed: bool = true,
+}
+
+/// The tag on every [[OutputCache]] entry: `HybridCache.remove_by_tag(OUTPUT_TAG)` empties
+/// the output cache.
+pub const OUTPUT_TAG: str = "plasma.output"
+
+/// Attaches a policy to endpoints, or exempts an endpoint from output caching.
+@derive(Eq, Show)
+pub struct OutputCacheRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    /// The policy, or `""` with `exempt`.
+    pub policy: str = "",
+    pub exempt: bool = false,
+}
+
+/// `.CacheOutput(policy)` on the endpoint for `operation`.
+pub fn cache_output(operation: str, policy: str) -> OutputCacheRule {
+    OutputCacheRule { operation: operation.clone(), policy: policy.clone() }
+}
+
+/// `MapGroup(group).CacheOutput(policy)`: every `GET` endpoint under the path `group`.
+pub fn cache_output_group(group: str, policy: str) -> OutputCacheRule {
+    OutputCacheRule { group: group.clone(), policy: policy.clone() }
+}
+
+/// `.CacheOutput(x => x.NoCache())` on the endpoint for `operation`: never cached, whatever
+/// group or base policy covers it.
+pub fn no_output_cache(operation: str) -> OutputCacheRule {
+    OutputCacheRule { operation: operation.clone(), exempt: true }
+}
+
+/// The policies and the rules that attach them.
+pub struct OutputCacheOptions {
+    pub policies: Vec<OutputCachePolicy> = [],
+    pub rules: Vec<OutputCacheRule> = [],
+    /// A policy for every `GET` endpoint no rule names (.NET's `AddBasePolicy`), or `""`.
+    pub base: str = "",
+    /// The largest body kept (.NET's `MaximumBodySize`). Larger responses are sent, not kept.
+    pub max_body_bytes: u64 = 1_048_576,
+}
+
+/// Request headers that carry credentials. A request with one of them is cached only per
+/// caller, or for `shared` policies.
+priv const CREDENTIAL_HEADERS: [str; 3] = ["Authorization", "Cookie", "X-API-Key"]
+
+/// `UseOutputCache()`: answers `GET` requests for covered endpoints from the [[HybridCache]],
+/// and keeps the handler's `200` answers there for the policy's duration. Concurrent requests
+/// for the same missing entry, on any thread, wait for one handler run. An answer isn't kept
+/// when it sets a cookie, says `Cache-Control: no-store`, or is larger than
+/// `options.max_body_bytes`. Kept answers get a strong `ETag` when they have none, and answers
+/// from the cache carry `Age`. `HEAD` requests pass through. Refuses to start on a rule naming
+/// an operation or group the API doesn't have, a streaming endpoint or an unknown policy.
+pub layer OutputCache(contract: http.ApiContract, options: OutputCacheOptions): http.Exchange needs { http.Exchange, HybridCache, plasma.authz.Caller, std.sys.Clock } fails { ConfigError } {
+    let plan: OutputPlan = output_plan(contract, options)?
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !(req.method() is .Get) || meta.match_status != 200 { return http.Exchange.handle(meta, mut req, body) }
+        let .Some(p) = endpoint_policy(plan, req) else { return http.Exchange.handle(meta, mut req, body) }
+        let policy: OutputCachePolicy = plan.policies[p].clone()
+        let .Some(caller) = caller_of(policy, req) else { return http.Exchange.handle(meta, mut req, body) }
+        let .Some(key) = output_key(policy, req, caller) else { return http.Exchange.handle(meta, mut req, body) }
+        let entry: EntryOptions = EntryOptions {
+            expiration_ms: policy.duration_ms,
+            tags: entry_tags(policy, caller),
+            distributed: policy.distributed,
+        }
+        let ran: std.sync.Mutex<Ran> = std.sync.Mutex.new(Ran.NotRun)
+        let stored: Option<Vec<u8>> = fly_output(key, entry, plan.max_body_bytes, meta, mut req, body, ran)
+        let leader: Ran = std.sync.Mutex.into_inner(move ran)
+        if stored is .Some(bytes) {
+            if decode_response(bytes, leader is .NotRun) is .Some(res) { return http.Outcome.Reply(res) }
+        }
+        match move leader {
+            .Passed(res) => http.Outcome.Reply(res),
+            .Aborted => http.Outcome.Abort,
+            // Another request's answer wasn't kept, so this one runs the handler too. `Kept`
+            // can't get here, since it decodes.
+            .NotRun | .Kept => http.Exchange.handle(meta, mut req, body),
+        }
+    }
+    ..
+}
+
+/// What happened to this request's own handler run inside the flight.
+priv enum Ran {
+    /// Another request ran the handler.
+    NotRun,
+    /// The handler's answer, which was kept.
+    Kept,
+    /// The handler's answer, which wasn't kept.
+    Passed(http.Response),
+    /// The handler answered with something other than a reply.
+    Aborted,
+}
+
+/// [[HybridCache.get_or_create_bytes]] for an answer: runs the handler when the entry is
+/// missing and keeps a cacheable answer, noting in `ran` what it did with one it didn't keep.
+priv fn fly_output(key: str, entry: EntryOptions, max_body: u64, meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody, ran: std.sync.Mutex<Ran>) -> Option<Vec<u8>> needs { http.Exchange, HybridCache, std.sys.Clock } {
+    HybridCache.get_or_create_bytes(key, entry) {
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => {
+                if cacheable(res, max_body) {
+                    note_ran(ran, Ran.Kept)
+                    .Some(encode_response(with_etag(res), std.time.wall_ns()))
+                } else {
+                    note_ran(ran, Ran.Passed(res))
+                    .None
+                }
+            },
+            _ => {
+                note_ran(ran, Ran.Aborted)
+                .None
+            },
+        }
+    }
+}
+
+priv fn note_ran(ran: std.sync.Mutex<Ran>, move what: Ran) {
+    std.sync.Mutex.with<Ran, ()>(ran, |mut r: Ran| { r = move what })
+}
+
+/// Whether `res` may be kept: a `200` without cookies or `no-store`, small enough to keep.
+priv fn cacheable(res: http.Response, max_body: u64) -> bool {
+    if res.status != 200 { return false }
+    if res.body is .SizedEmpty(_) || res.body.len() > max_body { return false }
+    if res.header("Set-Cookie") is .Some(_) { return false }
+    if res.header("Cache-Control") is .Some(cc) {
+        if std.text.ascii_lower_str(cc).contains("no-store") { return false }
+    }
+    true
+}
+
+/// `res` with a strong `ETag` from its body, unless it has one.
+priv fn with_etag(res: http.Response) -> http.Response {
+    if res.header("ETag") is .Some(_) { return res.clone() }
+    res.clone().with_header("ETag", body_etag(res.body.as_bytes()))
+}
+
+/// A strong entity tag for `body`: the first 16 bytes of its BLAKE3 hash, in hex.
+pub fn body_etag(body: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(body)
+    let out: str = "\""
+    for i in 0u64..16 { out.push(hex_byte(digest[i])) }
+    out.push("\"")
+    out
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let hi: u64 = (b >> 4).to_u64()
+    let lo: u64 = (b & 15).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+/// The tags of an entry kept under `policy` for `caller`.
+priv fn entry_tags(policy: OutputCachePolicy, caller: Caller) -> Vec<str> {
+    let tags: Vec<str> = [OUTPUT_TAG]
+    for t in policy.tags { tags.push(t.clone()) }
+    if caller is .Signed(id) {
+        for t in policy.caller_tags { tags.push("$t:$id") }
+    }
+    tags
+}
+
+/// Whose entry a request reads.
+priv enum Caller {
+    /// Everyone's: a `shared` policy.
+    Shared,
+    /// Anonymous callers'.
+    Anonymous,
+    /// One signed-in caller's, by `Principal.id()`.
+    Signed(str),
+}
+
+/// Whose entry `req` reads under `policy`, or `.None` when it mustn't be cached because it
+/// carries credentials that no attached caller accounts for.
+priv fn caller_of(policy: OutputCachePolicy, req: http.Request) -> Option<Caller> needs { plasma.authz.Caller } {
+    if plasma.authz.Caller.find() is .Some(p) {
+        return .Some(if policy.shared { Caller.Shared } else { Caller.Signed(p.id()) })
+    }
+    if policy.shared { return .Some(Caller.Shared) }
+    for h in CREDENTIAL_HEADERS {
+        if req.header(h) is .Some(_) { return .None }
+    }
+    .Some(Caller.Anonymous)
+}
+
+/// The cache key of `req` under `policy` for `caller`, or `.None` when its path or query
+/// doesn't parse.
+priv fn output_key(policy: OutputCachePolicy, req: http.Request, caller: Caller) -> Option<str> {
+    let key: str = "out:${policy.name}:"
+    key.push(req.header("Host") ?? "")
+    key.push("|")
+    key.push(std.bytes.to_str(req.path()) ?? return .None)
+    if !policy.vary_by_query.is_empty() {
+        let raw: str = std.bytes.to_str(req.query()) ?? return .None
+        let pairs: Vec<(str, str)> = http.parse_query_pairs(raw) ?? return .None
+        let kept: Vec<str> = []
+        for (k, v) in pairs {
+            if policy.vary_by_query.contains("*") || policy.vary_by_query.contains(k) { kept.push("${std.json.encode(k)}=${std.json.encode(v)}") }
+        }
+        // `?a=1&b=2` and `?b=2&a=1` are the same request.
+        kept.sort()
+        key.push("|q:")
+        key.push(std.text.join(kept, "&"))
+    }
+    for h in policy.vary_by_header {
+        key.push("|h:")
+        key.push(std.json.encode(req.header(h) ?? ""))
+    }
+    match caller {
+        .Shared => (),
+        .Anonymous => key.push("|anonymous"),
+        .Signed(id) => {
+            key.push("|c:")
+            key.push(id)
+        },
+    }
+    .Some(key)
+}
+
+/// An answer as the cache keeps it: `POC1`, the wall-clock nanoseconds it was kept at (8
+/// bytes), the status (2 bytes), the content type and the header lines (each a 4-byte length
+/// and its bytes), then the body. Integers are little-endian.
+priv const RESPONSE_MAGIC: str = "POC1"
+
+priv fn encode_response(res: http.Response, kept_wall_ns: i64) -> Vec<u8> {
+    let body: [u8] = res.body.as_bytes()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + res.headers.len() + 64)
+    b.push_str(RESPONSE_MAGIC)
+    b.push_u64_le(kept_wall_ns.to_u64())
+    b.push_u16_le(res.status)
+    b.push_u32_le(res.content_type.len().to_u32())
+    b.push_str(res.content_type)
+    b.push_u32_le(res.headers.len().to_u32())
+    b.push_str(res.headers)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The answer kept in `raw`, with `Age` when `from_cache`, or `.None` when `raw` isn't one.
+priv fn decode_response(raw: Vec<u8>, from_cache: bool) -> Option<http.Response> needs { std.sys.Clock } {
+    let n: u64 = raw.len()
+    if n < 22 || (std.text.from_utf8_slice(raw[0..4]) ?? "") != RESPONSE_MAGIC { return .None }
+    let kept: i64 = read_le(raw, 4, 8).to_i64()
+    let status: u16 = read_le(raw, 12, 2).to_u16()
+    let ct_len: u64 = read_le(raw, 14, 4)
+    if 18 + ct_len + 4 > n { return .None }
+    let content_type: str = std.text.from_utf8_slice(raw[18..18 + ct_len]) ?? return .None
+    let at: u64 = 18 + ct_len
+    let h_len: u64 = read_le(raw, at, 4)
+    at += 4
+    if at + h_len > n { return .None }
+    let headers: str = std.text.from_utf8_slice(raw[at..at + h_len]) ?? return .None
+    at += h_len
+    let body: http.Body = if at == n { http.Body.Empty } else { http.Body.Bytes(raw.slice(at, n)) }
+    let res: http.Response = http.Response { status, content_type, headers, body }
+    if !from_cache { return .Some(res) }
+    let age_ns: i64 = std.num.max(std.time.wall_ns() - kept, 0)
+    .Some(res.with_header("Age", "${age_ns / 1_000_000_000}"))
+}
+
+/// Each endpoint's policy, worked out once at startup.
+priv struct OutputPlan {
+    policies: Vec<OutputCachePolicy>,
+    routes: Vec<(http.Method, str)>,
+    /// Per route: the index of its policy, or `.None` when it isn't cached.
+    route_policies: Vec<Option<u64>>,
+    max_body_bytes: u64,
+}
+
+priv fn output_plan(contract: http.ApiContract, options: OutputCacheOptions) -> OutputPlan fails { ConfigError } {
+    let policies: Vec<OutputCachePolicy> = []
+    for p in options.policies {
+        if p.duration_ms == 0 { fail ConfigError { message: "output cache policy '${p.name}' needs duration_ms above 0" } }
+        if output_policy_index(policies, p.name) is .Some(_) { fail ConfigError { message: "two output cache policies are named '${p.name}'" } }
+        policies.push(p.clone())
+    }
+    let base: Option<u64> = if options.base.is_empty() { .None } else { .Some(find_output_policy(policies, options.base)?) }
+    for r in options.rules {
+        check_rule_names(contract, r.operation, r.group, "output cache")?
+        if !r.exempt { let _ = find_output_policy(policies, r.policy)? }
+    }
+    let routes: Vec<(http.Method, str)> = []
+    let route_policies: Vec<Option<u64>> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        // An operation's rule beats a group's, a longer group beats a shorter one, and an
+        // exemption beats both.
+        let best: Option<(u64, Option<u64>)> = .None
+        for r in options.rules {
+            if !rule_covers(r.operation, r.group, ep) { continue }
+            let rank: u64 = if r.exempt { std.u64.MAX } else if r.operation.is_empty() { r.group.len() } else { std.u64.MAX - 1 }
+            let chosen: Option<u64> = if r.exempt { .None } else { .Some(find_output_policy(policies, r.policy)?) }
+            let better: bool = match best {
+                .None => true,
+                .Some(b) => rank >= b.0,
+            }
+            if better { best = .Some((rank, chosen)) }
+        }
+        let named_by_rule: bool = best.is_some()
+        let policy: Option<u64> = match best {
+            .Some(b) => b.1,
+            .None => base,
+        }
+        if policy.is_some() && !(ep.method is .Get) {
+            if named_by_rule { fail ConfigError { message: "output cache rule covers ${ep.operation}, which isn't a GET endpoint" } }
+            route_policies.push(.None)
+            continue
+        }
+        if policy.is_some() && !(ep.route_kind is .Reply) {
+            fail ConfigError { message: "output cache can't keep ${ep.operation}, which streams its answer" }
+        }
+        route_policies.push(policy)
+    }
+    OutputPlan { policies, routes, route_policies, max_body_bytes: options.max_body_bytes }
+}
+
+priv fn endpoint_policy(plan: OutputPlan, req: http.Request) -> Option<u64> {
+    let .Some(i) = route_of(plan.routes, req) else { return .None }
+    plan.route_policies[i]
+}
+
+priv fn output_policy_index(policies: Vec<OutputCachePolicy>, name: str) -> Option<u64> {
+    for i in 0u64..policies.len() {
+        if policies[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_output_policy(policies: Vec<OutputCachePolicy>, name: str) -> u64 fails { ConfigError } {
+    output_policy_index(policies, name) ?? fail ConfigError { message: "no output cache policy is named '$name'" }
+}

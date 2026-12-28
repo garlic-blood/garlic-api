@@ -1,6 +1,7 @@
 /// A to-do API written the way .NET 11 minimal APIs are: typed routes and results from
 /// `@derive(http.Api)`, request validation, JWT bearer authentication, policies on endpoints and
-/// route groups, CORS and security headers.
+/// route groups, CORS, security headers, and caching with output caching, a HybridCache and
+/// ETags.
 ///
 /// Callers only see their own to-dos: a to-do that belongs to someone else answers `404`, the
 /// same as one that doesn't exist, so ids can't be probed.
@@ -69,10 +70,11 @@ pub service Todos {
     @http.get(path: "/todos/{id}")
     fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered }
 
-    /// Adds a to-do for the caller.
+    /// Adds a to-do for the caller. Answers `409` when the caller already has
+    /// [[MAX_TODOS_PER_CALLER]] to-dos or the store is full; delete some and try again.
     @http.post(path: "/todos", status: 201)
     @plasma.authz.require(policy: TodosWrite)
-    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered }
+    fn create(input: NewTodo) -> http.With<Todo> fails { plasma.results.Conflict, http.Answered }
 
     /// Deletes one of the caller's to-dos.
     @http.delete(path: "/todos/{id}")
@@ -122,6 +124,25 @@ pub fn rate_limits() -> plasma.harden.RateLimitOptions {
     }
 }
 
+/// Each caller's list is answered from the output cache for up to a minute, and dropped as soon
+/// as they create or delete a to-do.
+pub fn output_cache() -> plasma.cache.OutputCacheOptions {
+    plasma.cache.OutputCacheOptions {
+        policies: [plasma.cache.OutputCachePolicy { name: "mine", duration_ms: 60_000, caller_tags: ["todos"] }],
+        rules: [plasma.cache.cache_output("list", "mine")],
+    }
+}
+
+/// To-dos belong to one caller and change, so browsers may keep them but must check back each
+/// time: with the `ETag` from `plasma.cache.ConditionalRequests`, an unchanged answer costs a
+/// `304` without a body.
+pub fn response_caching() -> Vec<plasma.cache.ResponseCacheRule> {
+    [plasma.cache.response_cache_group("/api/todos", "private, no-cache")]
+}
+
+/// The HybridCache behind the output cache: 64 MiB in memory.
+pub fn hybrid_cache() -> plasma.cache.HybridCacheOptions { plasma.cache.HybridCacheOptions {} }
+
 /// Every request has 10 seconds, and a health check 1.
 pub fn timeouts() -> plasma.harden.TimeoutOptions {
     plasma.harden.TimeoutOptions { default_ms: 10_000, rules: [plasma.harden.timeout("health", 1_000)] }
@@ -129,33 +150,50 @@ pub fn timeouts() -> plasma.harden.TimeoutOptions {
 
 /// Where to-dos live.
 pub shareable service TodoStore {
-    fn add(owner: str, title: str, tags: Vec<str>) -> Todo
+    /// Stores a new to-do, or `.None` when `owner` or the store is at its limit.
+    fn add(owner: str, title: str, tags: Vec<str>) -> Option<Todo>
     fn list(owner: str) -> Vec<Todo>
     fn find(id: u64) -> Option<Todo>
     fn remove(id: u64) -> bool
     fn count() -> u64
 }
 
-/// To-dos in memory, gone when the process stops.
-pub layer TodoStore.Memory: TodoStore {
-    let todos: std.sync.Mutex<Vec<Todo>> = std.sync.Mutex.new([])
+/// The most to-dos one caller may keep in [[TodoStore.Memory]].
+pub const MAX_TODOS_PER_CALLER: u64 = 1000
 
-    fn add(owner: str, title: str, tags: Vec<str>) -> Todo {
-        std.sync.Mutex.with<Vec<Todo>, Todo>(todos, |mut all: Vec<Todo>| -> Todo {
-            let id: u64 = 1
-            for t in all {
-                if t.id >= id { id = t.id + 1 }
-            }
-            let todo: Todo = Todo { id, title: title.clone(), tags: tags.clone(), owner: owner.clone() }
-            all.push(todo.clone())
-            todo
+/// The most to-dos [[TodoStore.Memory]] keeps across every caller, a few tens of megabytes.
+pub const MAX_TODOS: u64 = 100000
+
+/// The to-dos in [[TodoStore.Memory]], how many each owner has, and the id the next one gets.
+priv struct Stored {
+    todos: Vec<Todo> = [],
+    owned: Map<str, u64> = Map.new<str, u64>(),
+    next_id: u64 = 1,
+}
+
+/// To-dos in memory, gone when the process stops. Ids come from a counter, so adding costs the
+/// same however many to-dos are stored, and a removed to-do's id is never given out again.
+/// New to-dos are refused, never older ones dropped, once their owner has
+/// [[MAX_TODOS_PER_CALLER]] or the store has [[MAX_TODOS]].
+pub layer TodoStore.Memory: TodoStore {
+    let store: std.sync.Mutex<Stored> = std.sync.Mutex.new(Stored {})
+
+    fn add(owner: str, title: str, tags: Vec<str>) -> Option<Todo> {
+        std.sync.Mutex.with<Stored, Option<Todo>>(store, |mut s: Stored| -> Option<Todo> {
+            let held: u64 = s.owned.get_cloned_str(owner) ?? 0
+            if held >= MAX_TODOS_PER_CALLER || s.todos.len() >= MAX_TODOS { return .None }
+            let todo: Todo = Todo { id: s.next_id, title: title.clone(), tags: tags.clone(), owner: owner.clone() }
+            s.next_id += 1
+            let _ = s.owned.put(owner.clone(), held + 1)
+            s.todos.push(todo.clone())
+            .Some(todo)
         })
     }
 
     fn list(owner: str) -> Vec<Todo> {
-        std.sync.Mutex.with<Vec<Todo>, Vec<Todo>>(todos, |mut all: Vec<Todo>| -> Vec<Todo> {
+        std.sync.Mutex.with<Stored, Vec<Todo>>(store, |mut s: Stored| -> Vec<Todo> {
             let out: Vec<Todo> = []
-            for t in all {
+            for t in s.todos {
                 if t.owner == owner { out.push(t.clone()) }
             }
             out
@@ -163,8 +201,8 @@ pub layer TodoStore.Memory: TodoStore {
     }
 
     fn find(id: u64) -> Option<Todo> {
-        std.sync.Mutex.with<Vec<Todo>, Option<Todo>>(todos, |mut all: Vec<Todo>| -> Option<Todo> {
-            for t in all {
+        std.sync.Mutex.with<Stored, Option<Todo>>(store, |mut s: Stored| -> Option<Todo> {
+            for t in s.todos {
                 if t.id == id { return .Some(t.clone()) }
             }
             .None
@@ -172,38 +210,44 @@ pub layer TodoStore.Memory: TodoStore {
     }
 
     fn remove(id: u64) -> bool {
-        std.sync.Mutex.with<Vec<Todo>, bool>(todos, |mut all: Vec<Todo>| -> bool {
-            let before: u64 = all.len()
-            all.retain(|t: Todo| -> bool { t.id != id })
-            all.len() != before
+        std.sync.Mutex.with<Stored, bool>(store, |mut s: Stored| -> bool {
+            let owner: Option<str> = .None
+            for t in s.todos {
+                if t.id == id { owner = .Some(t.owner.clone()) }
+            }
+            let .Some(o) = owner else { return false }
+            s.todos.retain(|t: Todo| -> bool { t.id != id })
+            let held: u64 = s.owned.get_cloned_str(o) ?? 1
+            let _ = s.owned.put(o.clone(), held - 1)
+            true
         })
     }
 
     fn count() -> u64 {
-        std.sync.Mutex.with<Vec<Todo>, u64>(todos, |mut all: Vec<Todo>| -> u64 { all.len() })
+        std.sync.Mutex.with<Stored, u64>(store, |mut s: Stored| -> u64 { s.todos.len() })
     }
 }
 
-/// The handlers. `plasma.auth.CurrentUser` is the caller of the request being handled.
-pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.validation.Messages } {
+/// The handlers. Each one that needs the caller takes it as `me`. Writes drop what the cache
+/// keeps for the caller: their list, tagged `todos:` and their id by [[output_cache]].
+pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.validation.Messages, plasma.cache.HybridCache } {
     fn health() -> str { "ok" }
 
-    fn list() -> Vec<Todo> fails { http.Answered } {
-        TodoStore.list(plasma.auth.CurrentUser.get()?.id())
-    }
+    fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(plasma.auth.CurrentUser.get()?.id()) }
 
     fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered } {
         let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
-        match TodoStore.find(id) {
-            .Some(t) if t.owner == me.id() => t,
-            _ => fail plasma.results.NotFound {},
-        }
+        // The store is in memory, so a cache in front of it would only add work.
+        let .Some(t) = TodoStore.find(id) else { fail plasma.results.NotFound {} }
+        if t.owner != me.id() { fail plasma.results.NotFound {} }
+        t
     }
 
-    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered } {
+    fn create(input: NewTodo) -> http.With<Todo> fails { plasma.results.Conflict, http.Answered } {
         plasma.validation.validate(input)?
         let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
-        let todo: Todo = TodoStore.add(me.id(), input.title.trim(), input.tags)
+        let .Some(todo) = TodoStore.add(me.id(), input.title.trim(), input.tags) else { fail plasma.results.Conflict {} }
+        plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
         http.With.created(todo.clone()).with_header("Location", "/api/todos/${todo.id}")
     }
 
@@ -212,6 +256,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.va
         let .Some(t) = TodoStore.find(id) else { fail plasma.results.NotFound {} }
         if t.owner != me.id() { fail plasma.results.NotFound {} }
         let _ = TodoStore.remove(id)
+        plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
     }
 
     fn stats() -> Stats { Stats { todos: TodoStore.count() } }
@@ -221,7 +266,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.va
 /// `plasma.auth.CurrentUser` set to the caller `plasma.authz.Authorize` already authenticated,
 /// the way Effect's security middleware `provides: CurrentUser`. The store outlives requests
 /// because it's provided outside.
-pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages } {
+pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages, plasma.cache.HybridCache } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Todos.Http.Routes.register(mut b, 0)?
     }

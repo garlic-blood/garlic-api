@@ -1,0 +1,196 @@
+namespace plasma.cache
+
+@derive(std.Json, Eq, Show)
+priv struct Weather {
+    city: str,
+    degrees: i64,
+}
+
+@derive(Eq, Show)
+priv struct Unavailable {
+    city: str,
+}
+
+priv const MS: u64 = 1_000_000
+
+priv fn small() -> HybridCacheOptions { HybridCacheOptions { max_local_bytes: 1_048_576 } }
+
+priv fn oslo(degrees: i64) -> Weather { Weather { city: "Oslo", degrees } }
+
+test "a stored value is returned without calling the factory again until it expires" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(opts) } {
+        let entry: EntryOptions = EntryOptions { expiration_ms: 1_000 }
+        assert get_or_create("w:oslo", entry) { => oslo(3) } == oslo(3)
+        std.sim.ClockCtrl.advance(999 * MS)
+        assert get_or_create("w:oslo", entry) { => oslo(99) } == oslo(3)
+        std.sim.ClockCtrl.advance(2 * MS)
+        assert get_or_create("w:oslo", entry) { => oslo(4) } == oslo(4)
+        assert HybridCache.stats() == HybridStats { local_hits: 1, misses: 2, creates: 2 }
+    }
+}
+
+test "a cache that stores nothing calls the factory every time without looking or waiting" {
+    let opts: HybridCacheOptions = HybridCacheOptions { max_local_bytes: 1_048_576, max_value_bytes: 0 }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576), HybridCache.Memory(opts) } {
+        let entry: EntryOptions = EntryOptions {}
+        assert !HybridCache.stores("w:oslo", entry)
+        assert get_or_create("w:oslo", entry) { => oslo(3) } == oslo(3)
+        assert get_or_create("w:oslo", entry) { => oslo(4) } == oslo(4)
+        let failed: Result<Weather, Unavailable> = try_get_or_create<Weather, Unavailable>("w:oslo", entry) { => .Err(Unavailable { city: "Oslo" }) }
+        assert failed == .Err(Unavailable { city: "Oslo" })
+        // Nothing was looked up, so nothing counts as a miss.
+        assert HybridCache.stats() == HybridStats {}
+    }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576), HybridCache.Memory(small()) } {
+        assert HybridCache.stores("w:oslo", EntryOptions {})
+        assert HybridCache.stores("w:oslo", EntryOptions { local: false })
+        assert !HybridCache.stores("w:oslo", EntryOptions { local: false, distributed: false })
+    }
+}
+
+test "a value the local tier dropped comes back from the distributed tier, not the factory" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576), HybridCache.Memory(opts) } {
+        let entry: EntryOptions = EntryOptions { expiration_ms: 10_000, local_expiration_ms: 100 }
+        assert get_or_create("w:oslo", entry) { => oslo(3) } == oslo(3)
+        std.sim.ClockCtrl.advance(101 * MS)
+        assert get_or_create("w:oslo", entry) { => oslo(99) } == oslo(3)
+        // It's local again.
+        assert get_or_create("w:oslo", entry) { => oslo(99) } == oslo(3)
+        std.sim.ClockCtrl.advance(10_000 * MS)
+        assert get_or_create("w:oslo", entry) { => oslo(5) } == oslo(5)
+        assert HybridCache.stats() == HybridStats { local_hits: 1, distributed_hits: 1, misses: 2, creates: 2 }
+    }
+}
+
+test "removing a tag removes the entries carrying it and leaves the rest" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576), HybridCache.Memory(opts) } {
+        set("w:oslo", oslo(3), EntryOptions { tags: ["weather", "norway"] })
+        set("w:rome", Weather { city: "Rome", degrees: 18 }, EntryOptions { tags: ["weather"] })
+        set("f:oslo", 2u64, EntryOptions { tags: ["flights"] })
+        HybridCache.remove_by_tag("norway")
+        assert get<Weather>("w:oslo") is .None
+        assert get<Weather>("w:rome") == .Some(Weather { city: "Rome", degrees: 18 })
+        HybridCache.remove_by_tag("weather")
+        assert get<Weather>("w:rome") is .None
+        assert get<u64>("f:oslo") == .Some(2)
+        // Stored after the removal, so it stays.
+        set("w:rome", Weather { city: "Rome", degrees: 19 }, EntryOptions { tags: ["weather"] })
+        assert get<Weather>("w:rome") == .Some(Weather { city: "Rome", degrees: 19 })
+        HybridCache.remove_by_tag("*")
+        assert get<u64>("f:oslo") is .None
+        assert get<Weather>("w:rome") is .None
+    }
+}
+
+test "a tag removed on one server misses on another whose local tier never saw it" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576) } {
+        std.sim.ClockCtrl.set_wall_base(1_798_000_000_000_000_000)
+        // Each `provide` is one server: its own local tier over the shared distributed one.
+        provide { HybridCache.Memory(opts) } {
+            set("w:oslo", oslo(3), EntryOptions { tags: ["weather"] })
+            set("f:oslo", 2u64, EntryOptions { tags: ["flights"] })
+        }
+        std.sim.ClockCtrl.advance(1 * MS)
+        provide { HybridCache.Memory(opts) } {
+            assert get<Weather>("w:oslo") == .Some(oslo(3))
+            HybridCache.remove_by_tag("weather")
+        }
+        std.sim.ClockCtrl.advance(1 * MS)
+        provide { HybridCache.Memory(opts) } {
+            assert get<Weather>("w:oslo") is .None
+            assert get<u64>("f:oslo") == .Some(2)
+            assert HybridCache.stats() == HybridStats { distributed_hits: 1 }
+        }
+    }
+}
+
+test "removing a key removes it from both tiers" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.Memory(1_048_576), HybridCache.Memory(opts) } {
+        set("w:oslo", oslo(3), EntryOptions {})
+        HybridCache.remove("w:oslo")
+        assert get<Weather>("w:oslo") is .None
+        assert DistributedCache.get("plasma:w:oslo") is .None
+    }
+}
+
+test "a failed factory stores nothing and its caller gets the failure" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(opts) } {
+        let failed: Result<Weather, Unavailable> = try_get_or_create<Weather, Unavailable>("w:oslo", EntryOptions {}) { => .Err(Unavailable { city: "Oslo" }) }
+        assert failed is .Err(Unavailable { city: "Oslo" })
+        let made: Result<Weather, Unavailable> = try_get_or_create<Weather, Unavailable>("w:oslo", EntryOptions {}) { => .Ok(oslo(3)) }
+        assert made == .Ok(oslo(3))
+        let kept: Result<Weather, Unavailable> = try_get_or_create<Weather, Unavailable>("w:oslo", EntryOptions {}) { => .Err(Unavailable { city: "Oslo" }) }
+        assert kept == .Ok(oslo(3))
+    }
+}
+
+test "values over the size limit and keys over the length limit are never stored" {
+    let opts: HybridCacheOptions = HybridCacheOptions { max_local_bytes: 1_048_576, max_value_bytes: 64, max_key_length: 16 }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(opts) } {
+        let big: str = std.text.repeat("x", 100)
+        assert get_or_create("big", EntryOptions {}) { => big.clone() } == big
+        assert get<str>("big") is .None
+        let long: str = std.text.repeat("k", 17)
+        assert get_or_create(long, EntryOptions {}) { => 1u64 } == 1
+        assert get_or_create(long, EntryOptions {}) { => 2u64 } == 2
+        assert get_or_create("k", EntryOptions {}) { => 1u64 } == 1
+        assert get_or_create("k", EntryOptions {}) { => 2u64 } == 1
+    }
+}
+
+test "the local tier forgets the least recently used values past its byte limit" {
+    let opts: HybridCacheOptions = HybridCacheOptions { max_local_bytes: 16_384 }
+    provide { std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(opts) } {
+        let value: str = std.text.repeat("v", 400)
+        for i in 0u64..200 { set("k$i", value, EntryOptions {}) }
+        let kept: u64 = 0
+        for i in 0u64..200 {
+            if get<str>("k$i") is .Some(_) { kept += 1 }
+        }
+        assert kept > 0
+        assert kept < 40
+        assert get<str>("k199") is .Some(_)
+    }
+}
+
+/// Counts factory runs across threads.
+priv shareable service Runs {
+    fn run() -> u64
+    fn count() -> u64
+}
+
+priv layer Runs.Live: Runs {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn run() -> u64 { n.fetch_add(1, .AcqRel) + 1 }
+    fn count() -> u64 { n.load(.Acquire) }
+}
+
+priv const CALLERS: u64 = 8
+
+/// A factory run that takes long enough for the other callers to arrive while it runs. The
+/// test's checks hold however the threads interleave: callers that arrive later find the value
+/// stored.
+priv fn slow_run() -> u64 needs { Runs, std.sys.Clock } {
+    std.time.sleep(std.time.millis(100))
+    Runs.run()
+}
+
+test "concurrent callers on several threads share one factory run" {
+    let opts: HybridCacheOptions = small()
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Runs.Live, DistributedCache.None, HybridCache.Memory(opts) } {
+        let callers: Vec<u64> = [i for i in 0u64..CALLERS]
+        let got: Vec<u64> = std.tasks.par_map(callers) { _ =>
+            get_or_create("slow", EntryOptions {}) { => slow_run() }
+        }
+        assert got == [1u64 for _ in 0u64..CALLERS]
+        assert Runs.count() == 1
+        assert HybridCache.stats().creates == 1
+    }
+}

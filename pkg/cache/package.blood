@@ -1,0 +1,14 @@
+/// `plasma.cache`: caching for plasma apps, after ASP.NET Core's: a HybridCache with a local
+/// and a distributed tier, output caching, response cache headers and conditional requests.
+Package {
+    name: "plasma.cache"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma.core" }
+        Dep { name: "plasma.authz", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

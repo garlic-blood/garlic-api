@@ -1,0 +1,104 @@
+namespace plasma.cache
+
+@derive(http.Api)
+@http.Api(prefix: "/v1")
+priv service Docs {
+    @http.get(path: "/pages/{name}", public: true)
+    fn page(name: str) -> str fails { http.Answered }
+
+    @http.get(path: "/dated", public: true)
+    fn dated() -> http.With<str>
+
+    @http.get(path: "/own", public: true)
+    fn own() -> http.With<str>
+
+    @http.get(path: "/reports/daily", public: true)
+    fn daily() -> str
+
+    @http.post(path: "/pages", public: true)
+    fn add() -> str
+}
+
+priv layer DocsLive: Docs {
+    fn page(name: str) -> str fails { http.Answered } {
+        if name == "gone" { fail http.Answered { answer: http.Response.status_problem(404) } }
+        "page $name"
+    }
+    fn dated() -> http.With<str> { http.With.ok("dated").with_header("Last-Modified", "Tue, 01 Dec 2026 10:00:00 GMT") }
+    fn own() -> http.With<str> { http.With.ok("own").with_header("Cache-Control", "no-cache").with_header("ETag", "W/\"v7\"") }
+    fn daily() -> str { "daily" }
+    fn add() -> str { "added" }
+}
+
+/// Status, then `ETag`, `Cache-Control` and `Vary` (`-` when absent), then the body.
+priv fn shape(srv: http.TestServer, req: http.TestReq) -> str needs { http.Exchange } {
+    let res: http.TestRes = srv.call(req)
+    let body: str = res.body_text() ?? "?"
+    "${res.status} ${res.header("ETag") ?? "-"} ${res.header("Cache-Control") ?? "-"} ${res.header("Vary") ?? "-"} $body"
+}
+
+test "a matching If-None-Match gets 304 with the validators and no body" {
+    let cond: ConditionalOptions = ConditionalOptions {}
+    provide { DocsLive, Docs.Http.App, http.Exchange.FromApp, ConditionalRequests(cond) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let tag: str = body_etag(std.bytes.of_str("page a"))
+        assert shape(srv, http.TestReq.get("/v1/pages/a")) == "200 $tag - - page a"
+        assert shape(srv, http.TestReq.get("/v1/pages/a").header("If-None-Match", tag)) == "304 $tag - - "
+        // Weak comparison, lists and `*` all match.
+        assert shape(srv, http.TestReq.get("/v1/pages/a").header("If-None-Match", "\"x\", W/$tag")) == "304 $tag - - "
+        assert shape(srv, http.TestReq.get("/v1/pages/a").header("If-None-Match", "*")) == "304 $tag - - "
+        assert shape(srv, http.TestReq.get("/v1/pages/b").header("If-None-Match", tag)) == "200 ${body_etag(std.bytes.of_str("page b"))} - - page b"
+        // The handler's own tag is the one compared.
+        assert shape(srv, http.TestReq.get("/v1/own").header("If-None-Match", "\"v7\"")) == "304 W/\"v7\" no-cache - "
+        // Errors and writes are left alone.
+        assert srv.call(http.TestReq.get("/v1/pages/gone").header("If-None-Match", "*")).status == 404
+        assert shape(srv, http.TestReq.post("/v1/pages").header("If-None-Match", "*")) == "200 - - - added"
+    }
+}
+
+test "If-Modified-Since gets 304 when Last-Modified is no later, and If-None-Match takes precedence" {
+    let cond: ConditionalOptions = ConditionalOptions {}
+    provide { DocsLive, Docs.Http.App, http.Exchange.FromApp, ConditionalRequests(cond) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/v1/dated").header("If-Modified-Since", "Tue, 01 Dec 2026 10:00:00 GMT")).status == 304
+        assert srv.call(http.TestReq.get("/v1/dated").header("If-Modified-Since", "Wed, 02 Dec 2026 10:00:00 GMT")).status == 304
+        assert srv.call(http.TestReq.get("/v1/dated").header("If-Modified-Since", "Tue, 01 Dec 2026 09:59:59 GMT")).status == 200
+        assert srv.call(http.TestReq.get("/v1/dated").header("If-Modified-Since", "not a date")).status == 200
+        let mismatched: http.TestReq = http.TestReq.get("/v1/dated").header("If-None-Match", "\"other\"").header("If-Modified-Since", "Wed, 02 Dec 2026 10:00:00 GMT")
+        assert srv.call(mismatched).status == 200
+    }
+}
+
+test "ResponseCache adds the covered endpoint's Cache-Control and Vary unless the handler set its own" {
+    let rules: Vec<ResponseCacheRule> = [
+        ResponseCacheRule { group: "/v1/pages", cache_control: "public, max-age=60", vary: "Accept-Language" },
+        response_cache_group("/v1/reports", "private, max-age=30"),
+        response_cache("own", "public, max-age=600"),
+    ]
+    provide { DocsLive, Docs.Http.App, http.Exchange.FromApp, ResponseCache(Docs.Http.contract(), rules) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert shape(srv, http.TestReq.get("/v1/pages/a")) == "200 - public, max-age=60 Accept-Language page a"
+        assert shape(srv, http.TestReq.get("/v1/reports/daily")) == "200 - private, max-age=30 - daily"
+        assert shape(srv, http.TestReq.get("/v1/own")) == "200 W/\"v7\" no-cache - own"
+        assert shape(srv, http.TestReq.get("/v1/dated")) == "200 - - - dated"
+        let gone: http.TestRes = srv.call(http.TestReq.get("/v1/pages/gone"))
+        assert gone.status == 404
+        assert gone.header("Cache-Control") is .None
+    }
+}
+
+test "ResponseCache refuses rules for unknown endpoints and invalid header values" {
+    let contract: http.ApiContract = Docs.Http.contract()
+    let bad: Vec<(ResponseCacheRule, str)> = [
+        (response_cache("pgae", "max-age=1"), "response cache rule names operation 'pgae', which Docs doesn't have"),
+        (response_cache("page", ""), "response cache rule has an invalid Cache-Control ''"),
+        (ResponseCacheRule { operation: "page", cache_control: "max-age=1", vary: "a\nb" }, "response cache rule has an invalid Vary 'a\nb'"),
+    ]
+    for (rule, want) in bad {
+        let planned: Result<HeaderPlan, ConfigError> = try header_plan(contract, [rule.clone()])
+        match planned {
+            .Err(e) => assert e.message == want,
+            .Ok(_) => assert false,
+        }
+    }
+}

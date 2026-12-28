@@ -35,15 +35,16 @@ priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
     ..
 }
 
-/// One shard: the served pipeline around the shared store, authenticator and rate-limit
-/// counters, tagged with the shard's number.
-priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// One shard: the served pipeline around the shared store, authenticator, rate-limit counters
+/// and cache, tagged with the shard's number.
+priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let index: u64 = Fleet.join()
     try {
         provide {
             plasma.authz.Caller.Slot,
             TodosApp,
             http.Exchange.FromApp,
+            plasma.cache.OutputCache(Todos.Http.contract(), output_cache()),
             plasma.authz.Authorize(Todos.Http.contract(), authorization()),
             plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
             ShardTag(index),
@@ -56,6 +57,7 @@ priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
         plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
         plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }
 
@@ -124,6 +126,8 @@ priv fn list_todos(port: u16, token: str) -> Answer needs { std.sys.Net } fails 
 
 /// What the client saw.
 priv struct Seen {
+    /// How many to-dos the list held before any write, which the output cache then keeps.
+    before: u64 = 99,
     created: Vec<u16> = [],
     over_limit: u16 = 0,
     listed: Vec<u16> = [],
@@ -141,6 +145,8 @@ priv fn note_shard(mut seen: Seen, shard: str) {
 priv fn drive(port: u16, token: str) -> Seen needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     wait_ready(port)?
     let seen: Seen = Seen {}
+    let first: Answer = list_todos(port, token)?
+    seen.before = std.text.split(first.body, "\"id\":").len() - 1
     // `rate_limits()` lets a caller write 20 times a minute, wherever the write lands.
     for i in 0u64..20 {
         let a: Answer = post_todo(port, token, "t$i")?
@@ -150,7 +156,7 @@ priv fn drive(port: u16, token: str) -> Seen needs { std.sys.Net, std.sys.Clock 
     let late: Answer = post_todo(port, token, "late")?
     seen.over_limit = late.status
     note_shard(mut seen, late.shard)
-    // Each address may make 100 requests a minute; 21 are used.
+    // Each address may make 100 requests a minute; 22 are used.
     for _ in 0u64..60 {
         if seen.shards.len() == SHARDS && seen.listed.len() >= 8 { break }
         let a: Answer = list_todos(port, token)?
@@ -170,6 +176,7 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
         TodoStore.Memory, plasma.validation.Messages.English,
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
         Fleet.Live,
     } {
         // A free port: bind one, note it, and let the shards bind it again.
@@ -189,12 +196,14 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
             if served is .Err(e) { fail e }
             driven?
         }
+        assert seen.before == 0
         assert seen.created == [201u16 for _ in 0u64..20]
         // The 21st write is refused however the kernel spread the 20 before it.
         assert seen.over_limit == 429
         assert seen.listed.len() >= 8
         for s in seen.listed { assert s == 200 }
-        // Every list, from whichever shard, holds all 20 to-dos.
+        // Every list, from whichever shard, holds all 20 to-dos: each write dropped the cached
+        // empty list for every shard.
         for n in seen.counts { assert n == 20 }
         assert seen.shards.len() == SHARDS
     }

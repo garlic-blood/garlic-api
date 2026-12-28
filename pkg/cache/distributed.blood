@@ -1,0 +1,68 @@
+/// [[DistributedCache]], .NET's `IDistributedCache`: a byte store every server shares, behind
+/// [[HybridCache]]'s local tier. [[DistributedCache.None]] is the default, so a HybridCache
+/// with nothing else provided is local only. [[DistributedCache.Memory]] keeps the store in this
+/// process, for tests and single-process deployments (.NET's `MemoryDistributedCache`), and
+/// [[DistributedCache.Redis]] keeps it in Redis.
+namespace plasma.cache
+
+/// A shared store of bytes by key, each with a time to live. A store that fails answers as if
+/// the key were missing, so a cache outage slows requests instead of failing them.
+pub shareable service DistributedCache default DistributedCache.None {
+    fn get(key: str) -> Option<Vec<u8>>
+
+    /// The values of `keys`, in order.
+    fn get_many(keys: Vec<str>) -> Vec<Option<Vec<u8>>> {
+        let out: Vec<Option<Vec<u8>>> = []
+        for k in keys { out.push(DistributedCache.get(k)) }
+        out
+    }
+
+    /// Stores `value` for `key` for `ttl_ms` milliseconds.
+    fn set(key: str, value: Vec<u8>, ttl_ms: u64)
+
+    fn remove(key: str)
+}
+
+/// No distributed tier: nothing is stored.
+pub layer DistributedCache.None: DistributedCache {
+    fn get(_key: str) -> Option<Vec<u8>> { .None }
+    fn get_many(keys: Vec<str>) -> Vec<Option<Vec<u8>>> { [Option<Vec<u8>>.None for _ in keys] }
+    fn set(_key: str, _value: Vec<u8>, _ttl_ms: u64) {}
+    fn remove(_key: str) {}
+}
+
+/// A store in this process's memory, shared by its threads, holding at most `max_bytes` of
+/// keys and values. The least recently used entries go first.
+pub layer DistributedCache.Memory(max_bytes: u64): DistributedCache needs { std.sys.Clock } fails { ConfigError } {
+    let store: cache.ShardedCache<str, Vec<u8>> = new_store(max_bytes)?
+    defer close_store(move store)
+
+    fn get(key: str) -> Option<Vec<u8>> {
+        let now: u64 = std.sys.Clock.now()
+        std.sync.Mutex.with(store.shard_for_str(key), |mut s: cache.Cache<str, Vec<u8>>| -> Option<Vec<u8>> { s.get_at(key, now) })
+    }
+
+    fn set(key: str, value: Vec<u8>, ttl_ms: u64) {
+        let now: u64 = std.sys.Clock.now()
+        let weight: u64 = key.len() + value.len() + 64
+        let ttl_ns: u64 = std.u64.saturating_mul(std.num.max(ttl_ms, 1), 1_000_000)
+        let _ = std.sync.Mutex.with(store.shard_for_str(key), |mut s: cache.Cache<str, Vec<u8>>| -> Option<Vec<u8>> {
+            s.put_weighted_with_ttl(key.clone(), value.clone(), weight, ttl_ns, now)
+        })
+    }
+
+    fn remove(key: str) {
+        let _ = std.sync.Mutex.with(store.shard_for_str(key), |mut s: cache.Cache<str, Vec<u8>>| -> Option<Vec<u8>> { s.remove(key) })
+    }
+}
+
+priv fn new_store(max_bytes: u64) -> cache.ShardedCache<str, Vec<u8>> fails { ConfigError } {
+    if max_bytes < 16 * 1024 { fail ConfigError { message: "a distributed memory cache needs max_bytes of at least 16384" } }
+    let made: Result<cache.ShardedCache<str, Vec<u8>>, cache.Error> = try cache.ShardedCache.new<str, Vec<u8>>(cache.Config { max_weight: max_bytes }, 16)
+    match move made {
+        .Ok(c) => c,
+        .Err(_) => fail ConfigError { message: "a distributed memory cache can't hold $max_bytes bytes" },
+    }
+}
+
+priv fn close_store(move c: cache.ShardedCache<str, Vec<u8>>) { c.close() }
