@@ -1,0 +1,83 @@
+/// What a deployment changes in [[ApiOptions]] without code, read with `plasma.config`.
+namespace plasma.stack
+
+/// Settings a deployment may change in [[ApiOptions]], such as the hosts it answers for, the
+/// browser origins it allows and its rate limits, read with `plasma.config.load_valid`. Every
+/// field is optional, and [[ApiSettings.apply]] changes only what is set, so the app's code
+/// still decides everything else. Under a section `api`, as environment variables with the
+/// prefix `APP_`:
+///
+///     APP_API__HOSTS=api.example.com
+///     APP_API__CORS_ORIGINS=https://app.example.com,https://admin.example.com
+///     APP_API__RATE_LIMITS__0__POLICY=writes
+///     APP_API__RATE_LIMITS__0__PERMITS=50
+@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+pub struct ApiSettings {
+    /// The `Host` values answered, replacing [[ApiOptions]]' `hosts`.
+    @plasma.validation.Validate(min_items: 1, items_required: true)
+    pub hosts: Option<Vec<str>> = .None,
+    /// Redirects plain-http requests to https, for a server behind a TLS proxy.
+    pub https_redirect: Option<bool> = .None,
+    /// The timeout of endpoints no rule covers, in milliseconds. `0` for none.
+    pub timeout_ms: Option<u64> = .None,
+    /// The browser origins every CORS policy allows, replacing the app's.
+    @plasma.validation.Validate(items_required: true)
+    pub cors_origins: Option<Vec<str>> = .None,
+    /// Changes to the app's rate-limit policies, by name.
+    pub rate_limits: Vec<RateLimitSetting> = [],
+    /// Request headers recorded on each request's log line, replacing the app's. `Authorization`,
+    /// `Cookie` and `X-API-Key` are never recorded.
+    pub log_headers: Option<Vec<str>> = .None,
+    /// Bodies shorter than this many bytes aren't compressed.
+    pub compress_min_bytes: Option<u64> = .None,
+    /// How often, in milliseconds, the server wakes with nothing to read, which is how soon an
+    /// event stream sends what's new.
+    @plasma.validation.Validate(min: 1, max: 60000)
+    pub tick_ms: Option<u64> = .None,
+}
+
+/// A change to one of the app's rate-limit policies.
+@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+pub struct RateLimitSetting {
+    /// The policy's name, such as `writes`.
+    @plasma.validation.Validate(required: true)
+    pub policy: str,
+    /// Requests allowed per window.
+    pub permits: Option<u64> = .None,
+    /// The window, in milliseconds.
+    pub window_ms: Option<u64> = .None,
+}
+
+/// `api` with what `settings` sets. A rate limit naming a policy the app doesn't have fails with
+/// its path under `path`, the section the settings were read from, such as `"api"`.
+pub fn ApiSettings.apply(settings: ApiSettings, move api: ApiOptions, path: str) -> ApiOptions fails { config.Error } {
+    if settings.hosts is .Some(hosts) { api.hosts = hosts.clone() }
+    if settings.https_redirect is .Some(on) { api.https_redirect.enabled = on }
+    if settings.timeout_ms is .Some(ms) { api.timeouts.default_ms = ms }
+    if settings.cors_origins is .Some(origins) {
+        for i in 0..api.cors.policies.len() { api.cors.policies[i].config.allow_origins = origins.clone() }
+    }
+    if settings.log_headers is .Some(headers) { api.request_log.request_headers = headers.clone() }
+    if settings.compress_min_bytes is .Some(n) { api.compression.min_bytes = n }
+    if settings.tick_ms is .Some(ms) { api.serve.tick_ms = .Some(ms) }
+    let err: config.Error = config.Error.new()
+    for k in 0..settings.rate_limits.len() {
+        let change: RateLimitSetting = settings.rate_limits[k]
+        let names: Vec<str> = []
+        let found: bool = false
+        for i in 0..api.rate_limits.policies.len() {
+            names.push(api.rate_limits.policies[i].name.clone())
+            if api.rate_limits.policies[i].name != change.policy { continue }
+            found = true
+            if change.permits is .Some(n) { api.rate_limits.policies[i].permits = n }
+            if change.window_ms is .Some(ms) { api.rate_limits.policies[i].window_ms = ms }
+        }
+        if !found {
+            let key: str = if path.is_empty() { "rate_limits.$k.policy" } else { "$path.rate_limits.$k.policy" }
+            let known: str = if names.is_empty() { "the app has none" } else { "the app's are ${std.text.join(names, ", ")}" }
+            err.push(config.Issue { key, kind: .InvalidValue, message: "names no rate-limit policy; $known", origin: .None, secret: false })
+        }
+    }
+    if !err.is_empty() { fail err }
+    api
+}

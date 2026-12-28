@@ -1,0 +1,177 @@
+/// Typed settings from layered sources, after Effect's `Config` and `ConfigProvider` and .NET's
+/// options binding.
+///
+/// The two halves are Effect's. A settings struct says what an app needs: its fields, their
+/// types, and their defaults. It derives `std.Json` and `std.JsonSchema`, and nothing else:
+///
+///     @derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+///     pub struct Settings {
+///         pub port: u16 = 8080,
+///         @plasma.validation.Validate(min_length: 32)
+///         pub jwt_secret: plasma.config.Secret = plasma.config.Secret.none(),
+///         pub limits: Limits = Limits {},
+///     }
+///
+/// A [[ConfigProvider]] only reads raw text at a path, such as `["limits", "permits"]`. Its layers
+/// are the sources: [[ConfigProvider.Values]] for a snapshot from Blood's `config` package (a
+/// TOML or `.env` file, or pairs in a test), and [[ConfigProvider.From]] for several sources where
+/// later ones win, such as a file, then environment variables, then command-line flags. Then
+/// [[load]] or [[load_valid]] reads every path the struct's schema names, decodes the values, and
+/// fails with every problem at once, each with its path and the source it came from:
+///
+///     provide { plasma.config.ConfigProvider.From([
+///         .Values { snapshot: config.load_toml_file("todo_api.toml", true)? },
+///         .Env { prefix: "TODO_API_" },
+///         .Args { args: std.os.args() },
+///     ]) } {
+///         let settings: Settings = plasma.config.load_valid<Settings>("")?
+///     }
+///
+/// Values are never echoed: an error names the path, what was expected and where the value came
+/// from, and a [[Secret]] shows and encodes as `<REDACTED>`.
+namespace plasma.config
+
+/// The raw text at a path, and where it came from.
+pub struct Found {
+    pub value: str,
+    pub origin: config.Origin,
+}
+
+/// Reads raw text by path, as Effect's `ConfigProvider` does. Paths are field names and list
+/// indexes from the settings struct, such as `["hosts", "0"]`. Swapping the layer swaps every
+/// source, as a test does with [[ConfigProvider.Values]].
+pub service ConfigProvider {
+    /// The text at `path`, or `.None` when no source has it.
+    fn lookup(path: Vec<str>) -> Option<Found>
+    /// Where `path` would be read from, such as `env TODO_API_PORT`, for a missing value's error.
+    fn names(path: Vec<str>) -> Vec<str>
+}
+
+/// One source of [[ConfigProvider.From]].
+pub enum Source {
+    /// Process environment variables, named by `prefix` and the path joined with `separator`, as
+    /// .NET's `Section__Key`. With `constant_case`, each segment is upper-cased, so the path
+    /// `["limits", "permits"]` with prefix `APP_` reads `APP_LIMITS__PERMITS`.
+    Env { prefix: str = "", separator: str = "__", constant_case: bool = true },
+    /// Command-line flags `--limits.permits=10` or `--limits.permits 10`; `:` also separates
+    /// segments, as in .NET's `--Limits:Permits`. Arguments that aren't flags are ignored, so the
+    /// whole of `std.os.args()` can be passed.
+    Args { args: Vec<str> },
+    /// A snapshot from Blood's `config` package, such as `config.load_toml_file(path)?` or
+    /// `config.Snapshot.from_pairs(pairs, label)`. Its keys are paths joined with `.`, as a TOML
+    /// file's flattened keys are.
+    Values { snapshot: config.Snapshot },
+}
+
+/// A provider with only `snapshot`'s values, as Effect's `ConfigProvider.fromUnknown`, for tests.
+pub layer ConfigProvider.Values(move snapshot: config.Snapshot): ConfigProvider {
+    fn lookup(path: Vec<str>) -> Option<Found> { snapshot_lookup(snapshot, path) }
+    fn names(path: Vec<str>) -> Vec<str> { ["key ${std.text.join(path, ".")}"] }
+}
+
+/// A provider reading `sources` in order, where a later source wins: list the defaults file
+/// first and the flags last, as .NET's `WebApplication.CreateBuilder` does.
+pub layer ConfigProvider.From(move sources: Vec<Source>): ConfigProvider needs { std.sys.Env } {
+    fn lookup(path: Vec<str>) -> Option<Found> {
+        let i: u64 = sources.len()
+        while i > 0 {
+            i = i - 1
+            if source_lookup(sources[i], path) is .Some(found) { return .Some(found) }
+        }
+        .None
+    }
+    fn names(path: Vec<str>) -> Vec<str> {
+        let out: Vec<str> = []
+        for s in sources { out.push(source_name(s, path)) }
+        out
+    }
+}
+
+/// Puts `source` in front of the provider given before it, as Effect's
+/// `ConfigProvider.layerAdd(source, { asPrimary: true })`: it wins where both have a value.
+pub layer ConfigProvider.Add(move source: Source): ConfigProvider needs { std.sys.Env, ConfigProvider } {
+    fn lookup(path: Vec<str>) -> Option<Found> {
+        if source_lookup(source, path) is .Some(found) { return .Some(found) }
+        ConfigProvider.lookup(path)
+    }
+    fn names(path: Vec<str>) -> Vec<str> {
+        let out: Vec<str> = ConfigProvider.names(path)
+        out.push(source_name(source, path))
+        out
+    }
+}
+
+/// Puts `source` behind the provider given before it, as Effect's
+/// `ConfigProvider.layerAdd(source)`: it's read only where the other has nothing.
+pub layer ConfigProvider.Fallback(move source: Source): ConfigProvider needs { std.sys.Env, ConfigProvider } {
+    fn lookup(path: Vec<str>) -> Option<Found> {
+        if ConfigProvider.lookup(path) is .Some(found) { return .Some(found) }
+        source_lookup(source, path)
+    }
+    fn names(path: Vec<str>) -> Vec<str> {
+        let out: Vec<str> = [source_name(source, path)]
+        for n in ConfigProvider.names(path) { out.push(n.clone()) }
+        out
+    }
+}
+
+priv fn source_lookup(source: Source, path: Vec<str>) -> Option<Found> needs { std.sys.Env } {
+    match source {
+        .Env { prefix, separator, constant_case } => {
+            let name: str = env_name(prefix, separator, constant_case, path)
+            let .Some(value) = std.sys.Env.var(name) else { return .None }
+            .Some(Found { value, origin: config.Origin.env(name) })
+        },
+        .Args { args } => args_lookup(args, std.text.join(path, ".")),
+        .Values { snapshot } => snapshot_lookup(snapshot, path),
+    }
+}
+
+priv fn source_name(source: Source, path: Vec<str>) -> str {
+    match source {
+        .Env { prefix, separator, constant_case } => "env ${env_name(prefix, separator, constant_case, path)}",
+        .Args { .. } => "flag --${std.text.join(path, ".")}",
+        .Values { .. } => "key ${std.text.join(path, ".")}",
+    }
+}
+
+priv fn env_name(prefix: str, separator: str, constant_case: bool, path: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for p in path { parts.push(if constant_case { std.text.ascii_upper_str(p) } else { p.clone() }) }
+    "$prefix${std.text.join(parts, separator)}"
+}
+
+priv fn snapshot_lookup(snapshot: config.Snapshot, path: Vec<str>) -> Option<Found> {
+    let key: str = std.text.join(path, ".")
+    let .Some(value) = snapshot.get_str(key) else { return .None }
+    let origin: config.Origin = config.Origin.inline("", key)
+    if snapshot.origin(key) is .Some(o) { origin = o.to_owned() }
+    .Some(Found { value: value.to_owned(), origin })
+}
+
+/// The last flag naming `key`, as `--key=value` or `--key value`, with `:` read as `.`.
+priv fn args_lookup(args: Vec<str>, key: str) -> Option<Found> {
+    let found: Option<Found> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        i = i + 1
+        if !arg.starts_with("--") { continue }
+        let flag: str = std.text.replace(arg[2..].clone(), ":", ".")
+        let (name, value): (str, Option<str>) = match try std.text.split_once(flag, "=") {
+            .Ok(pair) => (pair.before.clone(), .Some(pair.after.clone())),
+            .Err(_) => (flag.clone(), .None),
+        }
+        if name != key { continue }
+        let text: str = match value {
+            .Some(v) => v,
+            .None => {
+                if i >= args.len() { continue }
+                i = i + 1
+                args[i - 1].clone()
+            },
+        }
+        found = .Some(Found { value: text, origin: config.Origin.cli("--$name") })
+    }
+    found
+}

@@ -16,6 +16,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.stack` | `serve_api_on` and `ApiOptions`: every default layer below in one fixed order, with secure defaults. |
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.2 or 3.1 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
+| `plasma.config` | Typed settings from layered sources (files, environment variables, flags) through a swappable `ConfigProvider`, validated at startup, with secrets that never show. |
 | `plasma.sse` | Typed Server-Sent Events results, an event log for `Last-Event-ID` resumption, and the `Streams` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 | `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
@@ -34,6 +35,7 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | `TypedResults.ServerSentEvents<T>(...)` | `kind: .Sse` on the route and return `plasma.sse.Stream<T>`; publish with `stream.publish(event)` |
 | `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
 | `AddProblemDetails()` | errors are `application/problem+json` by default |
+| `IConfiguration`, `Configure<T>(section)` and `ValidateOnStart()` | a settings struct deriving `std.Json` and `std.JsonSchema`, read with `plasma.config.load_valid<T>(section)` through a `plasma.config.ConfigProvider` layer |
 | `AddValidation()` and DataAnnotations | `@derive(plasma.validation.Validate)` on the input type, and `@derive(http.Api, plasma.validation.Validated)` with `{T}.Validated` provided in front of the handlers |
 | async validators (`AsyncValidationAttribute`) | add to `plasma.validation.Errors` from the handler, which can use any service |
 | validation localization | provide your own `plasma.validation.Messages` layer |
@@ -515,6 +517,60 @@ provide {
 
 Every answer was the expected `200` or `304`. With caching off, a `304` saves only the body, because the handler still runs. These numbers show what a cache hit skips. A handler that is already cheap gains little, and the benchmark doesn't measure how much the cache costs it.
 
+## Settings
+
+`plasma.config` reads typed settings the way Effect's `Config` and `ConfigProvider` do, and covers what .NET's configuration and options binding do. A settings struct says what the app needs: its fields, their types and their defaults. It derives `std.Json` and `std.JsonSchema`, and `plasma.validation.Validate` for rules:
+
+```rust
+@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+pub struct Settings {
+    pub port: u16 = 8080,
+    @plasma.validation.Validate(min_length: 32)
+    pub jwt_secret: plasma.config.Secret,
+    @plasma.validation.Validate(min_length: 32)
+    pub key: Option<plasma.config.Secret> = .None,
+    pub api: plasma.stack.ApiSettings = plasma.stack.ApiSettings {},
+}
+
+provide {
+    plasma.config.ConfigProvider.From([
+        .Values { snapshot: config.load_toml_file("todo_api.toml", true)? },
+        .Env { prefix: "TODO_API_" },
+        .Args { args: std.os.args() },
+    ]),
+} {
+    let settings: Settings = plasma.config.load_valid<Settings>("")?
+}
+```
+
+A `plasma.config.ConfigProvider` only reads raw text at a path, such as `["api", "hosts"]`. Its layers are the sources, and swapping the layer swaps every source, as a test does:
+
+| Effect / .NET | `plasma.config` |
+|---|---|
+| `ConfigProvider.fromEnv`, .NET's `Section__Key` variables | `Source.Env { prefix: "APP_" }`: the path `["api", "hosts"]` reads `APP_API__HOSTS` |
+| `ConfigProvider.fromUnknown`, `appsettings.json` | `Source.Values` with a snapshot from Blood's `config` package: a TOML or `.env` file, or pairs in a test |
+| .NET's command-line provider | `Source.Args`: `--api.hosts=a` or `--api:hosts a` |
+| `ConfigProvider.layer(provider)` | `ConfigProvider.From(sources)`, where later sources win, or `ConfigProvider.Values(snapshot)` in a test |
+| `ConfigProvider.layerAdd(p, { asPrimary: true })`, `layerAdd(p)` | `ConfigProvider.Add(source)` in front of the provider before it, `ConfigProvider.Fallback(source)` behind it |
+| `Config.nested("database")`, `GetSection("Database")` | `plasma.config.load<T>("database")` |
+| `Config.redacted`, `Redacted<string>` | `plasma.config.Secret`, which shows as `<REDACTED>` |
+| `Config.withDefault`, `Config.option` | the field's default, and `Option<T>` |
+| `ValidateOnStart()` | `load_valid<T>`, which runs the type's `plasma.validation` rules |
+
+`load<T>` walks `T`'s JSON Schema and looks up each field at its path. A field no source has keeps its default, so a section can set one field and keep the rest. A list is one comma-separated value (`APP_HOSTS=a,b`) or indexed paths (`APP_HOSTS__0`), and a list of objects is read by index. Values are checked against the schema: integer bounds, `true`/`false`/`yes`/`no`/`1`/`0`, and an enum's variant names.
+
+Every problem is reported at once, with the path and where the value came from, and never the value:
+
+```text
+todo_api: configuration error (2 issues):
+  1. port: invalid value: expected a whole number from 0 to 65535 (from env TODO_API_PORT)
+  2. jwt_secret: missing: set key jwt_secret or env TODO_API_JWT_SECRET or flag --jwt_secret
+```
+
+A broken validation rule reads the same way, with the rule's message from `plasma.validation.Messages`. Validation runs after the values decode, so it reports once the values themselves are right. A `Secret` prints `<REDACTED>` through `std.Show`, string interpolation and so logs, and encodes to JSON as `<REDACTED>` too, as Effect's `Redacted` does, so settings encoded into a response or a log don't carry it. Call `secret.expose()` to read it. Rules such as `min_length` still check it: `@derive(plasma.validation.Validate)` reads a `Secret` field's text through the `plasma.validation.Text` trait instead of its JSON form.
+
+`plasma.stack.ApiSettings` is what a deployment changes in `ApiOptions` without code: `hosts`, `https_redirect`, `timeout_ms`, `cors_origins`, `rate_limits` by policy name, `log_headers`, `compress_min_bytes` and `tick_ms`. Every field is optional, and `settings.apply(api_options, "api")?` changes only what is set, so the app's code still decides the rest. A rate limit naming a policy the app doesn't have stops startup. The settings are read once at startup; changing a file takes a restart.
+
 ## Putting it together
 
 `plasma.stack.serve_api_on(listener, api)` serves an API inside every default layer, in a fixed order. `ApiOptions` names the contract and the authorization rules, and every other field has a secure default: hosts limited to loopback, security headers, 30-second timeouts, compression, `ETag`s, health probes, and the request log. The app provides what is its own (its handlers, the layers that belong inside authorization such as `OutputCache`, and its `http.SseHub` and `http.Ticker`), then calls it:
@@ -714,4 +770,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+API versioning comes next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

@@ -159,6 +159,22 @@ priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std
     let calls: Vec<std.meta.Expr> = []
     for f in fields {
         if f.private { continue }
+        if secret_of(s, f.ty) is .Some((optional, inner)) {
+            let (schema, must): (str, bool) = field_schema(s, f)?
+            let callee: std.meta.Def = std.meta.declared_use(s, if optional { "plasma.validation.internal.check_text_option" } else { "plasma.validation.internal.check_text" })?
+            let name: std.meta.Expr = std.meta.str_lit(mut b, f.name)
+            let field: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: f.name.clone(), base: value })
+            let rules: std.meta.Expr = std.meta.str_lit(mut b, schema)
+            let required: std.meta.Expr = std.meta.bool_lit(mut b, must)
+            calls.push(std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                callee,
+                type_args: [inner],
+                has_member: false,
+                member: "",
+                args: [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(field), std.meta.read_arg(rules), std.meta.read_arg(required)],
+            }))
+            continue
+        }
         let (helper, inner): (str, std.meta.Ty) = if std.meta.has_impl(s, f.ty) {
             ("plasma.validation.Errors.nested", f.ty)
         } else {
@@ -186,6 +202,15 @@ priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std
     let stmts: Vec<std.meta.Expr> = [check]
     for c in calls { stmts.push(c) }
     std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+}
+
+/// Whether `t` is a `plasma.config.Secret`, or an `Option` of one, with the secret's type.
+priv fn secret_of(s: std.meta.Schema, t: std.meta.Ty) -> Option<(bool, std.meta.Ty)> {
+    let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
+    let path: str = std.meta.def_info(s, def).path
+    if path == "plasma.config.Secret" { return .Some((false, t)) }
+    if path == "std.Option" && args.len() == 1 && secret_of(s, args[0]) is .Some((false, inner)) { return .Some((true, inner)) }
+    .None
 }
 
 /// The path of `t`'s type when it is `std.Option<A>` or `std.Vec<A>`, with `A`.
@@ -318,6 +343,8 @@ priv fn base_of(s: std.meta.Schema, t: std.meta.Ty) -> (str, Kind) {
             let i: std.meta.DefInfo = std.meta.def_info(s, def)
             if i.path == "std.Vec" && args.len() == 1 { return ("{\"type\":\"array\",\"items\":${base_of(s, args[0]).0}}", Kind.List) }
             if i.path == "std.Option" && args.len() == 1 { return ("{\"anyOf\":[${base_of(s, args[0]).0},{\"type\":\"null\"}]}", Kind.Other) }
+            // A setting's secret is text in its JSON form, so text rules check it.
+            if i.path == "plasma.config.Secret" { return ("{\"type\":\"string\",\"writeOnly\":true}", Kind.Text) }
             if i.path.starts_with("std.") || i.path.starts_with("http.") || !args.is_empty() { return ("{}", Kind.Other) }
             ("{\"$$ref\":${q("#/components/schemas/${i.name}")}}", Kind.Other)
         },
@@ -359,29 +386,9 @@ priv fn check_value(mut e: Errors, path: str, v: std.json.Value, schema: std.jso
     let r: std.json.Value = schema.clone()
     if json_field(schema, "anyOf") is .Some(any) && (try any.at(0)).ok() is .Some(first) { r = first }
     if v.as_str() is .Some(text) {
-        let min: Option<u64> = json_u64(r, "minLength")
-        let max: Option<u64> = json_u64(r, "maxLength")
-        if text.trim().is_empty() {
-            if (min ?? 0) >= 1 { e.add(path, .Required) }
-            return
-        }
-        match (min, max) {
-            (.Some(lo), .Some(hi)) => e.length(path, text, lo, hi),
-            (.Some(lo), .None) => if lo > 1 { e.min_length(path, text, lo) },
-            (.None, .Some(hi)) => e.max_length(path, text, hi),
-            _ => (),
-        }
-        if json_field(r, "format") is .Some(f) {
-            if f.as_str() == .Some("email") { e.email(path, text) }
-            if f.as_str() == .Some("uri") { e.url(path, text) }
-        }
-        if json_field(r, "enum") is .Some(allowed) {
-            let list: Vec<str> = []
-            for i in 0..allowed.len() {
-                if (try allowed.at(i)).ok() is .Some(a) && a.as_str() is .Some(s) { list.push(s) }
-            }
-            e.one_of(path, text, list)
-        }
+        // A secret's JSON form is redacted, so `check_text` checks its text instead.
+        if json_field(r, "writeOnly") is .Some(w) && w.as_bool() == .Some(true) { return }
+        check_str(mut e, path, text, r)
     } else if v.is_number() {
         if json_field(r, "minimum") is .Some(lo) && json_field(r, "maximum") is .Some(hi) && v.as_i64() is .Some(n) && lo.as_i64() is .Some(a) && hi.as_i64() is .Some(b) {
             e.range(path, n, a, b)
@@ -395,6 +402,56 @@ priv fn check_value(mut e: Errors, path: str, v: std.json.Value, schema: std.jso
                 if (try v.at(i)).ok() is .Some(item) { check_value(mut e, "$path[$i]", item, items, false) }
             }
         }
+    }
+}
+
+priv fn check_str(mut e: Errors, path: str, text: str, r: std.json.Value) {
+    let min: Option<u64> = json_u64(r, "minLength")
+    let max: Option<u64> = json_u64(r, "maxLength")
+    if text.trim().is_empty() {
+        if (min ?? 0) >= 1 { e.add(path, .Required) }
+        return
+    }
+    match (min, max) {
+        (.Some(lo), .Some(hi)) => e.length(path, text, lo, hi),
+        (.Some(lo), .None) => if lo > 1 { e.min_length(path, text, lo) },
+        (.None, .Some(hi)) => e.max_length(path, text, hi),
+        _ => (),
+    }
+    if json_field(r, "format") is .Some(f) {
+        if f.as_str() == .Some("email") { e.email(path, text) }
+        if f.as_str() == .Some("uri") { e.url(path, text) }
+    }
+    if json_field(r, "enum") is .Some(allowed) {
+        let list: Vec<str> = []
+        for i in 0..allowed.len() {
+            if (try allowed.at(i)).ok() is .Some(a) && a.as_str() is .Some(s) { list.push(s) }
+        }
+        e.one_of(path, text, list)
+    }
+}
+
+/// Checks the text of a field whose JSON form doesn't show it, such as a
+/// `plasma.config.Secret`, against `schema`, the field's rules. Referenced by derived
+/// [[Validate]] impls.
+pub fn plasma.validation.internal.check_text<T: Text>(mut errors: Errors, field: str, value: T, schema: str, required: bool) {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(schema)
+    let .Ok(s) = parsed else { return }
+    let r: std.json.Value = s.clone()
+    if json_field(s, "anyOf") is .Some(any) && (try any.at(0)).ok() is .Some(first) { r = first }
+    let text: str = value.text()
+    if required && text.trim().is_empty() {
+        errors.add(field, .Required)
+        return
+    }
+    check_str(mut errors, field, text, r)
+}
+
+/// [[check_text]] for an `Option` field: nothing to check when it is `None`.
+pub fn plasma.validation.internal.check_text_option<T: Text>(mut errors: Errors, field: str, value: Option<T>, schema: str, required: bool) {
+    match value {
+        .Some(v) => plasma.validation.internal.check_text<T>(mut errors, field, v, schema, required),
+        .None => if required { errors.add(field, .Required) },
     }
 }
 

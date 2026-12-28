@@ -51,10 +51,16 @@ pub struct Errors {
     plasma.validation.derive_validate,
     attrs: plasma.validation.ValidateAttrs,
     outputs: ["default", "fn {T}.json_schema", "impl plasma.validation.Validated for {T}"],
-    uses: [plasma.validation.internal.check, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each, plasma.validation.Validated],
+    uses: [plasma.validation.internal.check, plasma.validation.internal.check_text, plasma.validation.internal.check_text_option, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each, plasma.validation.Validated],
 )
 pub trait Validate {
     fn validate(value: Self, mut errors: Errors)
+}
+
+/// A value whose JSON form hides its text, such as `plasma.config.Secret`. `@derive(Validate)`
+/// checks a field of this kind by its text, which only the check sees.
+pub trait Text {
+    fn text(value: Self) -> str
 }
 
 /// Derived on a `@derive(http.Api)` service, emits `layer {T}.Validated: T needs { T, Messages }`.

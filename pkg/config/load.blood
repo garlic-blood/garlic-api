@@ -1,0 +1,248 @@
+/// Reading a settings struct through [[ConfigProvider]], guided by its JSON Schema, as Effect's
+/// `Config.schema` reads a `Schema.Struct`.
+namespace plasma.config
+
+/// Reads `T` from the provider under `path`, such as `""` for the root or `"database"` for a
+/// section, as Effect's `Config.nested`. Each field is looked up at its path; a field no source
+/// has keeps its default, and nested structs and lists are read the same way. Fails with every
+/// missing or malformed value at once, naming the path and where its value came from, but never
+/// the value.
+pub fn load<T: std.Json + std.JsonSchema>(path: str) -> T needs { ConfigProvider } fails { config.Error } {
+    let read: Read = read_all(std.JsonSchema.json_schema<T>(), path)?
+    decode<T>(read, path)?
+}
+
+/// [[load]], then the type's `plasma.validation` rules, as .NET's `ValidateOnStart()`. A broken
+/// rule fails like a malformed value: with the path, the rule's message and the value's source.
+pub fn load_valid<T: std.Json + std.JsonSchema + plasma.validation.Validate>(path: str) -> T needs { ConfigProvider, plasma.validation.Messages } fails { config.Error } {
+    let read: Read = read_all(std.JsonSchema.json_schema<T>(), path)?
+    let value: T = decode<T>(read, path)?
+    let errors: plasma.validation.Errors = plasma.validation.Errors.new()
+    value.validate(mut errors)
+    if errors.is_empty() { return value }
+    let err: config.Error = config.Error.new()
+    for v in errors.violations() {
+        let key: str = join_key(path, std.text.replace(std.text.replace(v.field, "[", "."), "]", ""))
+        err.push(config.Issue {
+            key: key.clone(),
+            kind: .InvalidValue,
+            message: plasma.validation.Messages.message(v.field, v.rule),
+            origin: origin_of(read, key),
+            secret: true,
+        })
+    }
+    fail err
+}
+
+/// What a read found: the settings as JSON, and where each value came from.
+priv struct Read {
+    priv json: str = "",
+    priv origins: Vec<(str, config.Origin)> = [],
+    priv issues: Vec<config.Issue> = [],
+}
+
+priv fn read_all(schema: std.json.Value, path: str) -> Read needs { ConfigProvider } fails { config.Error } {
+    let r: Read = Read {}
+    let segs: Vec<str> = if path.is_empty() { [] } else { std.text.split(path, ".") }
+    r.json = walk(schema, segs, mut r, true) ?? "{}"
+    if !r.issues.is_empty() {
+        let err: config.Error = config.Error.new()
+        for i in r.issues { err.push(i.clone()) }
+        fail err
+    }
+    r
+}
+
+priv fn decode<T: std.Json>(read: Read, path: str) -> T fails { config.Error } {
+    match try std.json.decode<T>(read.json) {
+        .Ok(v) => v,
+        // The schema's checks came first, so this is a type the schema can't describe. The
+        // decoder's message isn't passed on, since it can quote the input.
+        .Err(_) => {
+            let err: config.Error = config.Error.new()
+            err.push(config.Issue { key: path.clone(), kind: .InvalidValue, message: "the settings don't decode as their type", origin: .None, secret: true })
+            fail err
+        },
+    }
+}
+
+priv fn origin_of(read: Read, key: str) -> Option<config.Origin> {
+    for (k, o) in read.origins {
+        if k == key { return .Some(o.clone()) }
+    }
+    .None
+}
+
+priv fn join_key(path: str, field: str) -> str {
+    if path.is_empty() { field.clone() } else if field.is_empty() { path.clone() } else { "$path.$field" }
+}
+
+/// The JSON for the value `schema` describes at `segs`, or `.None` when no source has any of
+/// it. A missing `required` value is recorded in `r`.
+priv fn walk(schema: std.json.Value, segs: Vec<str>, mut r: Read, required: bool) -> Option<str> needs { ConfigProvider } {
+    let s: std.json.Value = non_null(schema)
+    let kind: str = type_of(s)
+    if kind == "object" { return walk_object(s, segs, mut r, required) }
+    if kind == "array" { return walk_array(s, segs, mut r) }
+    if kind.is_empty() { return .None }
+    let key: str = std.text.join(segs, ".")
+    let .Some(found) = ConfigProvider.lookup(segs) else {
+        if required { r.issues.push(missing(key, segs)) }
+        return .None
+    }
+    let value: Option<str> = scalar(s, kind, key, found, mut r)
+    value
+}
+
+priv fn walk_object(s: std.json.Value, segs: Vec<str>, mut r: Read, required: bool) -> Option<str> needs { ConfigProvider } {
+    let .Some(props) = field(s, "properties") else { return .None }
+    let .Object { keys, values } = props else { return .None }
+    let needed: Vec<str> = []
+    if field(s, "required") is .Some(list) {
+        for i in 0..list.len() {
+            if (try list.at(i)).ok() is .Some(item) && item.as_str() is .Some(name) { needed.push(name) }
+        }
+    }
+    // A missing required field only counts when the object itself is there or required: a
+    // section left out entirely keeps its default.
+    let inner: Read = Read {}
+    let parts: str = ""
+    for i in 0..std.buf.len(keys) {
+        let name: str = std.buf.get(keys, i).clone()
+        let path: Vec<str> = segs.clone()
+        path.push(name.clone())
+        if walk(std.buf.get(values, i).clone(), path, mut inner, needed.contains(name)) is .Some(json) {
+            if !parts.is_empty() { parts.push(",") }
+            parts.push("${std.json.encode(name)}:$json")
+        }
+    }
+    for o in inner.origins { r.origins.push(o.clone()) }
+    if parts.is_empty() && !required { return .None }
+    for i in inner.issues { r.issues.push(i.clone()) }
+    .Some("{$parts}")
+}
+
+/// A list: one value split at commas, such as `HOSTS=a,b`, or indexed paths `hosts.0`, `hosts.1`,
+/// as .NET reads `Hosts__0`. A list of objects is only read by index.
+priv fn walk_array(s: std.json.Value, segs: Vec<str>, mut r: Read) -> Option<str> needs { ConfigProvider } {
+    let items: std.json.Value = field(s, "items") ?? std.json.Value.Null
+    let kind: str = type_of(non_null(items))
+    let key: str = std.text.join(segs, ".")
+    let parts: Vec<str> = []
+    if kind != "object" && kind != "array" && !kind.is_empty() {
+        if ConfigProvider.lookup(segs) is .Some(found) {
+            if found.value.trim().is_empty() { return .Some("[]") }
+            for item in std.text.split(found.value, ",") {
+                let one: Found = Found { value: item.trim(), origin: found.origin.clone() }
+                if scalar(non_null(items), kind, key, one, mut r) is .Some(json) { parts.push(json) }
+            }
+            return .Some("[${std.text.join(parts, ",")}]")
+        }
+    }
+    let i: u64 = 0
+    while i < 1000 {
+        let path: Vec<str> = segs.clone()
+        path.push("$i")
+        let .Some(json) = walk(items, path, mut r, false) else { break }
+        parts.push(json)
+        i = i + 1
+    }
+    if parts.is_empty() { .None } else { .Some("[${std.text.join(parts, ",")}]") }
+}
+
+/// The JSON for one found value of JSON type `kind`, checked against `s`'s bounds and allowed
+/// values. A malformed value is recorded with its source, but not its text.
+priv fn scalar(s: std.json.Value, kind: str, key: str, found: Found, mut r: Read) -> Option<str> {
+    r.origins.push((key.clone(), found.origin.clone()))
+    let text: str = found.value
+    if kind == "string" {
+        if field(s, "enum") is .Some(allowed) {
+            let names: Vec<str> = []
+            for i in 0..allowed.len() {
+                if (try allowed.at(i)).ok() is .Some(a) && a.as_str() is .Some(n) { names.push(n) }
+            }
+            if !names.contains(text) {
+                r.issues.push(invalid(key, "expected one of ${std.text.join(names, ", ")}", found.origin))
+                return .None
+            }
+        }
+        return .Some(std.json.encode(text))
+    }
+    if kind == "boolean" {
+        match config.parse_bool(text) {
+            .Some(b) => return .Some(if b { "true" } else { "false" }),
+            .None => {
+                r.issues.push(invalid(key, "expected true or false", found.origin))
+                return .None
+            },
+        }
+    }
+    if kind == "integer" {
+        let lo: Option<i64> = if field(s, "minimum") is .Some(m) { m.as_i64() } else { .None }
+        let hi: Option<i64> = if field(s, "maximum") is .Some(m) { m.as_i64() } else { .None }
+        let expected: str = match (lo, hi) {
+            (.Some(a), .Some(b)) => "expected a whole number from $a to $b",
+            (.Some(a), .None) => "expected a whole number of at least $a",
+            _ => "expected a whole number",
+        }
+        // u64 values above i64's range are whole numbers too.
+        if lo == .Some(0) && (try std.text.parse_u64(text)).ok() is .Some(n) {
+            if hi is .Some(b) && b >= 0 && n > b.to_u64() {
+                r.issues.push(invalid(key, expected, found.origin))
+                return .None
+            }
+            return .Some("$n")
+        }
+        let .Some(n) = (try std.text.parse_i64(text)).ok() else {
+            r.issues.push(invalid(key, expected, found.origin))
+            return .None
+        }
+        if (lo is .Some(a) && n < a) || (hi is .Some(b) && n > b) {
+            r.issues.push(invalid(key, expected, found.origin))
+            return .None
+        }
+        return .Some("$n")
+    }
+    if kind == "number" {
+        match try std.json.Value.parse(text) {
+            .Ok(v) => if v.is_number() { return .Some(v.encode()) },
+            .Err(_) => (),
+        }
+        r.issues.push(invalid(key, "expected a number", found.origin))
+        return .None
+    }
+    .None
+}
+
+priv fn missing(key: str, segs: Vec<str>) -> config.Issue needs { ConfigProvider } {
+    config.Issue { key: key.clone(), kind: .Missing, message: "set ${std.text.join(ConfigProvider.names(segs), " or ")}", origin: .None, secret: false }
+}
+
+priv fn invalid(key: str, message: str, origin: config.Origin) -> config.Issue {
+    config.Issue { key: key.clone(), kind: .InvalidValue, message: message.clone(), origin: .Some(origin.clone()), secret: true }
+}
+
+/// The schema without `null`: an `Option`'s `anyOf` branch or `type` list entry that isn't null.
+priv fn non_null(s: std.json.Value) -> std.json.Value {
+    if field(s, "anyOf") is .Some(any) {
+        for i in 0..any.len() {
+            if (try any.at(i)).ok() is .Some(branch) && type_of(branch) != "null" { return branch }
+        }
+    }
+    s.clone()
+}
+
+/// The schema's JSON type, the first that isn't `null` when it lists several, or `""`.
+priv fn type_of(s: std.json.Value) -> str {
+    let .Some(t) = field(s, "type") else {
+        if field(s, "properties") is .Some(_) { return "object" }
+        return ""
+    }
+    if t.as_str() is .Some(name) { return name }
+    for i in 0..t.len() {
+        if (try t.at(i)).ok() is .Some(item) && item.as_str() is .Some(name) && name != "null" { return name }
+    }
+    ""
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }

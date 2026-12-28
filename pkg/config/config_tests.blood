@@ -1,0 +1,147 @@
+namespace plasma.config
+
+@derive(Copy, std.Json, std.JsonSchema)
+pub struct Limits {
+    pub permits: u64 = 100,
+    pub window_ms: u64 = 60000,
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct Upstream {
+    pub url: str,
+    pub weight: u16 = 1,
+}
+
+@derive(Copy, std.Json, std.JsonSchema, std.Eq, std.Show)
+pub enum Level { Debug, Info, Warn }
+
+@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+pub struct Settings {
+    @plasma.validation.Validate(min: 1, max: 65535)
+    pub port: u16 = 8080,
+    pub name: str,
+    pub debug: bool = false,
+    pub level: Level = Level.Info,
+    pub hosts: Vec<str> = ["localhost"],
+    pub limits: Limits = Limits {},
+    pub upstreams: Vec<Upstream> = [],
+    pub contact: Option<str> = .None,
+    @plasma.validation.Validate(min_length: 32)
+    pub secret: Secret = Secret.none(),
+}
+
+priv fn values(move pairs: Vec<(str, str)>) -> config.Snapshot { config.Snapshot.from_pairs(move pairs, "test") }
+
+priv fn env(pairs: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty() }
+
+test "fields keep their defaults, and nested sections are read field by field" {
+    provide { ConfigProvider.Values(values([("name", "api"), ("limits.permits", "5")])) } {
+        let s: Settings = load<Settings>("")?
+        assert s.name == "api" && s.port == 8080 && s.level == Level.Info
+        // Only permits was set: window_ms keeps its default rather than the section's.
+        assert s.limits.permits == 5 && s.limits.window_ms == 60000
+        assert s.hosts == ["localhost"] && s.contact.is_none() && s.upstreams.is_empty()
+    }
+}
+
+test "later sources win: file, then environment, then flags" {
+    let file: config.Snapshot = config.parse_toml_config("name = \"file\"\nport = 1000\n[limits]\npermits = 7\nwindow_ms = 10", "app.toml")?
+    provide {
+        std.sys.Env.Fixed(env([("APP_PORT", "2000"), ("APP_LIMITS__PERMITS", "8"), ("APP_NAME", "env")])),
+        ConfigProvider.From([
+            .Values { snapshot: file },
+            .Env { prefix: "APP_" },
+            .Args { args: ["serve", "--name=flag", "--limits:window_ms", "20"] },
+        ]),
+    } {
+        let s: Settings = load<Settings>("")?
+        assert s.name == "flag" && s.port == 2000
+        assert s.limits.permits == 8 && s.limits.window_ms == 20
+    }
+}
+
+test "Add puts a source in front of the earlier provider, Fallback behind it" {
+    provide {
+        std.sys.Env.Empty,
+        ConfigProvider.Values(values([("name", "base"), ("port", "1")])),
+        ConfigProvider.Add(.Args { args: ["--port", "2"] }),
+        ConfigProvider.Fallback(.Values { snapshot: values([("name", "fallback"), ("debug", "yes")]) }),
+    } {
+        let s: Settings = load<Settings>("")?
+        assert s.port == 2 && s.name == "base" && s.debug
+    }
+}
+
+test "lists come from one comma-separated value or from indexes, and objects from indexes" {
+    provide {
+        ConfigProvider.Values(values([
+            ("name", "x"), ("hosts", "a.example, b.example"),
+            ("upstreams.0.url", "http://one"), ("upstreams.1.url", "http://two"), ("upstreams.1.weight", "3"),
+        ])),
+    } {
+        let s: Settings = load<Settings>("")?
+        assert s.hosts == ["a.example", "b.example"]
+        assert s.upstreams.len() == 2 && s.upstreams[1].url == "http://two" && s.upstreams[1].weight == 3 && s.upstreams[0].weight == 1
+    }
+    provide { ConfigProvider.Values(values([("name", "x"), ("hosts.0", "c"), ("hosts.1", "d")])) } {
+        assert load<Settings>("")?.hosts == ["c", "d"]
+    }
+}
+
+test "a section is read under its path" {
+    provide { ConfigProvider.Values(values([("app.name", "scoped"), ("app.limits.permits", "9"), ("name", "root")])) } {
+        let s: Settings = load<Settings>("app")?
+        assert s.name == "scoped" && s.limits.permits == 9
+    }
+}
+
+test "every problem is reported at once, with its path and source, and never its value" {
+    provide {
+        std.sys.Env.Fixed(env([("APP_PORT", "70000"), ("APP_DEBUG", "maybe"), ("APP_LEVEL", "Loud")])),
+        ConfigProvider.From([.Env { prefix: "APP_" }]),
+    } {
+        let r: Result<Settings, config.Error> = try load<Settings>("")
+        let .Err(e) = r else { assert false; return }
+        let text: str = std.text.show(e)
+        assert e.issues.len() == 4
+        assert text.contains("port: invalid value: expected a whole number from 0 to 65535 (from env APP_PORT)")
+        assert text.contains("debug: invalid value: expected true or false (from env APP_DEBUG)")
+        assert text.contains("level: invalid value: expected one of Debug, Info, Warn (from env APP_LEVEL)")
+        // A missing required field says where it would be read.
+        assert text.contains("name: missing: set env APP_NAME")
+        assert !text.contains("70000") && !text.contains("maybe") && !text.contains("Loud")
+    }
+}
+
+test "a required field inside a list item is only missing when the item is there" {
+    provide { ConfigProvider.Values(values([("name", "x"), ("upstreams.0.weight", "2")])) } {
+        let r: Result<Settings, config.Error> = try load<Settings>("")
+        let .Err(e) = r else { assert false; return }
+        assert e.issues.len() == 1 && e.issues[0].key == "upstreams.0.url" && e.issues[0].kind == .Missing
+    }
+}
+
+test "validation rules run at load, and a secret never shows" {
+    provide {
+        plasma.validation.Messages.English,
+        std.sys.Env.Fixed(env([("APP_SECRET", "too-short-to-sign"), ("APP_PORT", "0")])),
+        ConfigProvider.From([.Values { snapshot: values([("name", "x")]) }, .Env { prefix: "APP_" }]),
+    } {
+        let r: Result<Settings, config.Error> = try load_valid<Settings>("")
+        let .Err(e) = r else { assert false; return }
+        let text: str = std.text.show(e)
+        assert e.issues.len() == 2
+        assert text.contains("port: invalid value:") && text.contains("(from env APP_PORT)")
+        assert text.contains("secret: invalid value:") && text.contains("(from env APP_SECRET)")
+        assert !text.contains("too-short-to-sign")
+    }
+    let long: str = "0123456789abcdef0123456789abcdef"
+    provide { plasma.validation.Messages.English, ConfigProvider.Values(values([("name", "x"), ("secret", long.clone())])) } {
+        let s: Settings = load_valid<Settings>("")?
+        assert s.secret.expose() == long
+        assert std.text.show(s.secret) == "<REDACTED>" && "${s.secret}" == "<REDACTED>"
+        // Encoding the settings, as a response or a log might, leaves the secret out.
+        let encoded: str = std.json.encode(s)
+        assert !encoded.contains(long) && encoded.contains("\"secret\":\"<REDACTED>\"")
+    }
+}

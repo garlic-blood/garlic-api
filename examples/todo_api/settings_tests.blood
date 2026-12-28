@@ -1,0 +1,43 @@
+namespace todo_api
+
+priv const GOOD_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn environment(pairs: [(str, str)]) -> std.sys.EnvMap { std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty() }
+
+test "settings come from the environment, then flags, and change the stack's defaults" {
+    provide {
+        std.sys.Fs.Empty,
+        std.sys.Env.Fixed(environment([
+            ("TODO_API_JWT_SECRET", GOOD_SECRET), ("TODO_API_PORT", "9000"),
+            ("TODO_API_API__CORS_ORIGINS", "https://app.example.com"),
+            ("TODO_API_API__RATE_LIMITS__0__POLICY", "writes"), ("TODO_API_API__RATE_LIMITS__0__PERMITS", "5"),
+        ])),
+    } {
+        // `serve PORT` beats the environment, and `--https-redirect` is a setting too.
+        let s: Settings = load_settings(["serve", "9100", "--https-redirect", "--api.hosts=api.example.com"])?
+        assert s.port == 9100 && s.jwt_secret.expose() == GOOD_SECRET && s.key.is_none()
+        let api: plasma.stack.ApiOptions = s.api.apply(api_options("", false), "api")?
+        assert api.hosts == ["api.example.com"] && api.https_redirect.enabled
+        assert api.cors.policies[0].config.allow_origins == ["https://app.example.com"]
+        // Only the named policy changed, and only its permits.
+        assert api.rate_limits.policies[1].name == "writes" && api.rate_limits.policies[1].permits == 5 && api.rate_limits.policies[1].window_ms == 60_000
+        assert api.rate_limits.policies[0].permits == 100
+        // What isn't set keeps the code's choice.
+        assert api.timeouts.default_ms == 10_000
+    }
+}
+
+test "a missing or short secret stops startup, naming where to set it" {
+    provide { std.sys.Fs.Empty, std.sys.Env.Empty } {
+        let r: Result<Settings, config.Error> = try load_settings(["serve"])
+        let .Err(e) = r else { assert false; return }
+        assert std.text.show(e).contains("jwt_secret: missing: set key jwt_secret or env TODO_API_JWT_SECRET or flag --jwt_secret")
+    }
+    provide { std.sys.Fs.Empty, std.sys.Env.Fixed(environment([("TODO_API_JWT_SECRET", "short"), ("TODO_API_KEY", "also-short")])) } {
+        let r: Result<Settings, config.Error> = try load_settings(["serve"])
+        let .Err(e) = r else { assert false; return }
+        let text: str = std.text.show(e)
+        assert e.issues.len() == 2 && text.contains("(from env TODO_API_JWT_SECRET)") && text.contains("(from env TODO_API_KEY)")
+        assert !text.contains("also-short")
+    }
+}

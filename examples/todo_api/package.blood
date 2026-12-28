@@ -15,7 +15,9 @@ Package {
         Dep { name: "plasma.health", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "plasma.compress", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "plasma.sse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "plasma.stack", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.stack", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "plasma.config", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "plasma.host", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jwt", source: .Blood }

@@ -14,6 +14,7 @@ Routing, parameter binding, typed results and route groups come from Blood's `@d
 - **`plasma.harden`**: security headers, CORS, allowed hosts, forwarded headers, HTTPS redirection, rate limits and request timeouts.
 - **`plasma.cache`**: `HybridCache`, output caching, `Cache-Control` rules and `ETag`s.
 - **`plasma.openapi`**: OpenAPI 3.2 documents (or 3.1, for older tools), with schemas from your types, event streams, and security from your rules.
+- **`plasma.config`**: typed settings from a file, environment variables and flags, validated at startup, with secrets that never show.
 - **`plasma.sse`**: typed Server-Sent Events results, with event ids, `Last-Event-ID` resumption and `retry`, on every thread.
 - **`plasma.health`**, **`plasma.observe`** and **`plasma.compress`**: health probes, request logs, traces and metrics, and compression.
 - **`plasma.host`**: several HTTP surfaces on one server, and one thread per core.

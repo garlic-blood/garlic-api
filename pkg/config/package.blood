@@ -1,0 +1,10 @@
+/// `plasma.config`: typed settings read from layered sources, after Effect's `Config` and
+/// `ConfigProvider` and .NET's options binding.
+Package {
+    name: "plasma.config"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma.validation", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+    ]
+}

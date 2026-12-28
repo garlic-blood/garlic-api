@@ -8,9 +8,50 @@
 ///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/todos
 ///     curl http://127.0.0.1:8080/openapi/v1.json
 ///
-/// Set `TODO_API_KEY` to at least 32 random bytes to accept it in `X-API-Key` as well, for
-/// automation that writes to-dos as `automation`. It can't reach the admin endpoints.
+/// Its [[Settings]] come from `todo_api.toml` in the working directory when there is one, then
+/// `TODO_API_` environment variables, then flags, later ones winning: `TODO_API_PORT=9000`,
+/// `TODO_API_API__HOSTS=api.example.com` or `--api.timeout_ms=5000`. Set `TODO_API_KEY` to at
+/// least 32 random bytes to accept it in `X-API-Key` as well, for automation that writes to-dos
+/// as `automation`. It can't reach the admin endpoints.
 namespace todo_api
+
+/// The to-do API's settings, read by [[load_settings]].
+@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+pub struct Settings {
+    /// The port to listen on, also given as `serve PORT`.
+    pub port: u16 = 8080,
+    /// The HS256 key that signs and checks bearer tokens, at least 32 random bytes.
+    @plasma.validation.Validate(min_length: 32)
+    pub jwt_secret: plasma.config.Secret,
+    /// A key automation may send in `X-API-Key`, at least 32 random bytes.
+    @plasma.validation.Validate(min_length: 32)
+    pub key: Option<plasma.config.Secret> = .None,
+    /// The proxies allowed to say who the client is, replacing [[forwarding]]'s.
+    @plasma.validation.Validate(items_required: true)
+    pub trusted_proxies: Option<Vec<str>> = .None,
+    /// What the deployment changes in [[api_options]], such as `api.hosts`.
+    pub api: plasma.stack.ApiSettings = plasma.stack.ApiSettings {},
+}
+
+/// The settings file, read when it exists.
+pub const SETTINGS_FILE: str = "todo_api.toml"
+
+/// [[Settings]] from [[SETTINGS_FILE]], `TODO_API_` environment variables and `args`, later ones
+/// winning. `serve PORT` and `--https-redirect` are short for `--port PORT` and
+/// `--api.https_redirect=true`.
+pub fn load_settings(args: Vec<str>) -> Settings needs { std.sys.Env, std.sys.Fs } fails { config.Error } {
+    let file: config.Snapshot = config.load_toml_file(SETTINGS_FILE, true)?
+    let flags: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == "--https-redirect" { flags.push("--api.https_redirect=true") } else if i == 1 && args[0] == "serve" && !args[i].starts_with("--") { flags.push("--port=${args[i]}") } else { flags.push(args[i].clone()) }
+    }
+    provide {
+        plasma.validation.Messages.English,
+        plasma.config.ConfigProvider.From([.Values { snapshot: file }, .Env { prefix: "TODO_API_" }, .Args { args: flags }]),
+    } {
+        plasma.config.load_valid<Settings>("")?
+    }
+}
 
 /// The `iss` and `aud` of this API's tokens.
 pub const ISSUER: str = "https://login.example.com"
@@ -64,15 +105,26 @@ pub fn dev_token(secret: [u8], subject: str, roles: Vec<str>, scopes: Vec<str>, 
     jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str(payload), key)?
 }
 
-priv const USAGE: str = "usage: todo_api serve [PORT] [--https-redirect] | todo_api token SUBJECT [--role ROLE]... [--scope SCOPE]..."
+priv const USAGE: str = "usage: todo_api serve [PORT] [--https-redirect] [--SETTING=VALUE]... | todo_api token SUBJECT [--role ROLE]... [--scope SCOPE]..."
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let args: Vec<str> = std.os.args()
-    let .Some(secret) = std.sys.Env.var("TODO_API_JWT_SECRET") else {
-        std.sys.Stdio.eprintln("todo_api: set TODO_API_JWT_SECRET to at least 32 random bytes")
+    if args.is_empty() || (args[0] != "serve" && args[0] != "token") || (args[0] == "token" && args.len() < 2) {
+        std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    if args.len() >= 2 && args[0] == "token" {
+    // Every problem at once, each with its setting and where its value came from, never the
+    // value itself.
+    let loaded: Result<Settings, config.Error> = try load_settings(args)
+    let settings: Settings = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("todo_api: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    let secret: str = settings.jwt_secret.expose()
+    if args[0] == "token" {
         let roles: Vec<str> = []
         let scopes: Vec<str> = []
         let i: u64 = 2
@@ -97,29 +149,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
             },
         }
     }
-    // `serve [PORT] [--https-redirect]`, the flag anywhere after `serve`.
-    let https_redirect: bool = false
-    let rest: Vec<str> = []
-    for i in 1u64..args.len() {
-        if args[i] == "--https-redirect" { https_redirect = true } else { rest.push(args[i].clone()) }
-    }
-    if rest.len() > 1 || (args.len() >= 1 && args[0] != "serve") {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
-    let api_key: str = std.sys.Env.var("TODO_API_KEY") ?? ""
-    if !api_key.is_empty() && api_key.len() < 32 {
-        std.sys.Stdio.eprintln("todo_api: TODO_API_KEY must be at least 32 bytes")
-        return 2
-    }
     let verifying: Result<jwt.VerifyingKey, jwt.Error> = try jwt.VerifyingKey.hs256(std.bytes.of_str(secret))
     let .Ok(key) = verifying else {
-        std.sys.Stdio.eprintln("todo_api: TODO_API_JWT_SECRET must be at least 32 bytes")
+        std.sys.Stdio.eprintln("todo_api: jwt_secret isn't a usable HS256 key")
         return 2
     }
+    let api_key: str = if settings.key is .Some(k) { k.expose() } else { "" }
+    let proxies: plasma.harden.ForwardedOptions = forwarding()
+    if settings.trusted_proxies is .Some(list) { proxies.trusted_proxies = list.clone() }
+    let port: u16 = settings.port
     let served: Result<(), str> = try {
-        let port: u16 = if rest.len() == 1 { std.num.parse_u64(rest[0])?.to_u16() } else { 8080 }
-        let api: plasma.stack.ApiOptions = api_options(openapi(.V3_2)?, https_redirect)
+        let api: plasma.stack.ApiOptions = settings.api.apply(api_options(openapi(.V3_2)?, false), "api")?
+        let https_redirect: bool = api.https_redirect.enabled
         let registry: metrics.Registry = metrics.Registry.new()
         defer registry.close()
         // The store, the authenticator, the rate-limit counters, the cache and the metrics are
@@ -128,7 +169,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         // builds its own request pipeline around them.
         provide {
             std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.auth.Authenticator.AlsoApiKeys(api_keys(api_key)),
-            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(forwarding()), plasma.harden.RateLimitStore.Memory(api.rate_limits),
+            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxies), plasma.harden.RateLimitStore.Memory(api.rate_limits),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
             plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
             plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
@@ -140,11 +181,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         .Ok(())
     } catch {
         std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        config.Error { issues } => .Err(std.text.show(config.Error { issues })),
         plasma.harden.ConfigError { message } => .Err(message),
         plasma.cache.ConfigError { message } => .Err(message),
         plasma.openapi.DocumentError { message } => .Err(message),
-        std.Malformed { .. } => .Err("PORT must be a number"),
-        std.Overflow { .. } => .Err("PORT is too large"),
         // Only `metrics.Error` is left: the registry refused the request histogram.
         e => .Err("metrics: ${std.text.show(e)}"),
     }
