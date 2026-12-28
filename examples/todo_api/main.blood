@@ -120,18 +120,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         let document: str = openapi()?
         // Fail on a bad rule now, not once per thread.
         let _plan: plasma.authz.Plan = plasma.authz.Plan.compile(contract, rules)?
-        std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready")
+        std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
         if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
         let proxy: plasma.harden.ForwardedOptions = forwarding()
         let limits: plasma.harden.RateLimitOptions = rate_limits()
         let caching: plasma.cache.HybridCacheOptions = hybrid_cache()
-        // The store, the authenticator, the rate-limit counters and the cache are shareable,
-        // so every thread sees the same to-dos, counts against the same limits and reuses the
-        // same cached answers. Each thread builds its own request pipeline around them.
+        let registry: metrics.Registry = metrics.Registry.new()
+        defer registry.close()
+        // The store, the authenticator, the rate-limit counters, the cache and the metrics are
+        // shareable, so every thread sees the same to-dos, counts against the same limits,
+        // reuses the same cached answers and records into the same histogram. Each thread
+        // builds its own request pipeline around them.
         provide {
             std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer),
             plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(caching),
+            plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
         } {
             plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers, redirect) }?
         }
@@ -144,6 +148,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         plasma.openapi.DocumentError { message } => .Err(message),
         std.Malformed { .. } => .Err("PORT must be a number"),
         std.Overflow { .. } => .Err("PORT is too large"),
+        // Only `metrics.Error` is left: the registry refused the request histogram.
+        e => .Err("metrics: ${std.text.show(e)}"),
     }
     if served is .Err(message) {
         std.sys.Stdio.eprintln("todo_api: $message")
@@ -153,7 +159,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
 }
 
 /// One thread of the server: its request pipeline around the shared store and authenticator.
-priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: plasma.harden.CorsOptions, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: plasma.harden.CorsOptions, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         provide {
             // One text line per request on stderr.
@@ -185,6 +191,8 @@ priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plas
             plasma.health.Health(plasma.health.HealthOptions {}),
             plasma.harden.AllowedHosts(allowed_hosts()),
             plasma.harden.SecurityHeaders(headers),
+            // Outside every layer that refuses requests, so refusals are measured too.
+            plasma.observe.RequestMetrics,
             // Last, so it logs every answer, refusals included.
             plasma.observe.RequestLog(request_log()),
             http.SseHub.None,

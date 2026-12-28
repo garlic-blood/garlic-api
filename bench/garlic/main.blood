@@ -68,7 +68,7 @@ priv struct Shelf {
 
 /// todo_api.TodosApp without authentication: every request runs as `ada` with the
 /// `todos:write` scope.
-pub layer AnonymousApp: http.App needs { todo_api.TodoStore, plasma.validation.Messages, plasma.cache.HybridCache } {
+pub layer AnonymousApp: http.App needs { todo_api.TodoStore, plasma.validation.Messages, plasma.cache.HybridCache, plasma.observe.HttpMetrics } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = todo_api.Todos.Http.Routes.register(mut b, 0)?
     }
@@ -142,6 +142,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         provide {
             std.tasks.PoolTasks, TodoStore.Counter, plasma.auth.Authenticator.JwtBearer(move key, todo_api.bearer_options()),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(caching),
+            // For the API's admin metrics endpoint; nothing records into it here.
+            plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
         } {
             if threads == 1 {
                 // As examples/todo_api serves: one thread.
@@ -183,8 +185,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         plasma.authz.ConfigError { message } => .Err(message),
         plasma.openapi.DocumentError { message } => .Err(message),
         plasma.cache.ConfigError { message } => .Err(message),
-        // Only `http.RouteConflict` is left.
-        _ => .Err("the API's routes conflict"),
+        // Only `http.RouteConflict` and `metrics.Error` are left.
+        _ => .Err("the API's routes conflict, or its metrics didn't start"),
     }
     if served is .Err(message) {
         std.sys.Stdio.eprintln("plasma-bench: $message")
@@ -195,7 +197,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
 
 /// Serves the to-do API on `listener` until the process stops: as examples/todo_api does, or
 /// without authentication and authorization when `anonymous`.
-fn serve_on(listener: std.os.Fd, anonymous: bool) needs { todo_api.TodoStore, plasma.auth.Authenticator, plasma.cache.HybridCache, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, plasma.authz.ConfigError, plasma.openapi.DocumentError } {
+fn serve_on(listener: std.os.Fd, anonymous: bool) needs { todo_api.TodoStore, plasma.auth.Authenticator, plasma.cache.HybridCache, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, plasma.authz.ConfigError, plasma.openapi.DocumentError } {
     let contract: http.ApiContract = todo_api.Todos.Http.contract()
     let rules: plasma.authz.AuthorizationOptions = todo_api.authorization()
     let origins: http.CorsConfig = todo_api.cors()

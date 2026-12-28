@@ -34,11 +34,19 @@ pub layer HttpMetrics.Registry(move registry: metrics.Registry, options: HttpMet
     let duration: metrics.HistogramVec = duration_histogram(registry, options)?
     defer metrics.HistogramVec.close(move duration)
 
-    fn record(method: str, route: str, status: u16, seconds: f64) {
-        let code: str = if status == 0 { "" } else { "$status" }
-        // The labels always match the histogram's, so this can't fail.
-        duration.observe([method.clone(), route.clone(), code], seconds) ?? ()
-    }
+    fn record(method: str, route: str, status: u16, seconds: f64) { observe_request(duration, method, route, status, seconds) }
+
+    fn export() -> str { registry.export_prometheus() }
+}
+
+/// [[HttpMetrics.Registry]] in a registry of its own, for apps without metrics of their own.
+pub layer HttpMetrics.Memory(options: HttpMetricsOptions): HttpMetrics fails { metrics.Error } {
+    let registry: metrics.Registry = metrics.Registry.new()
+    defer metrics.Registry.close(move registry)
+    let duration: metrics.HistogramVec = duration_histogram(registry, options)?
+    defer metrics.HistogramVec.close(move duration)
+
+    fn record(method: str, route: str, status: u16, seconds: f64) { observe_request(duration, method, route, status, seconds) }
 
     fn export() -> str { registry.export_prometheus() }
 }
@@ -77,24 +85,38 @@ priv fn duration_histogram(registry: metrics.Registry, options: HttpMetricsOptio
     )?
 }
 
+priv fn observe_request(duration: metrics.HistogramVec, method: str, route: str, status: u16, seconds: f64) {
+    let code: str = if status == 0 { "" } else { "$status" }
+    // The labels always match the histogram's, so this can't fail.
+    duration.observe([method.clone(), route.clone(), code], seconds) ?? ()
+}
+
 priv fn record_request(meta: http.RequestMeta, req: http.Request, status: u16) needs { HttpMetrics, std.sys.Clock } {
     let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns)
     HttpMetrics.record(method_name(req.method()), route_of(req), status, elapsed_ns.to_f64() / 1_000_000_000.0)
 }
 
-/// Answers `GET` and `HEAD` on `path`, such as `/metrics`, with [[HttpMetrics]] as Prometheus
-/// text, from the request head. Provide it outside [[RequestMetrics]] so scrapes aren't counted.
-/// There anyone who reaches the server can read it: to require credentials, provide it inside
-/// `plasma.authz.Authorize` instead, where scrapes count too.
+/// [[HttpMetrics]] as a Prometheus text answer, for an endpoint that serves the metrics. Declare
+/// that endpoint in the API, such as `@http.get(path: "/admin/metrics")` with a policy, and
+/// `plasma.authz.Authorize` guards it like any other, the way
+/// `MapPrometheusScrapingEndpoint().RequireAuthorization()` does in .NET.
+pub fn metrics_response() -> http.Response needs { HttpMetrics } {
+    http.Response.text(200, HttpMetrics.export())
+        .with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Answers `GET` and `HEAD` on `path`, such as `/metrics`, with [[metrics_response]], from the
+/// request head. It's open to anyone who reaches the server: `plasma.authz.Authorize` only
+/// guards the API's routes, and passes other paths on, wherever this layer sits. Serve it on a
+/// port that isn't public, or serve [[metrics_response]] from an endpoint with a policy instead.
+/// Provide it outside [[RequestMetrics]] so scrapes aren't counted.
 pub layer ServeMetrics(path: str): http.Exchange needs { http.Exchange, HttpMetrics } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if !(req.method() is .Get || req.method() is .Head) || !std.bytes.eq(req.path(), std.bytes.of_str(path)) {
             return http.Exchange.check_head(meta, req)
         }
-        let res: http.Response = http.Response.text(200, HttpMetrics.export())
-            .with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
-            .with_header("Cache-Control", "no-store")
-        http.ExchangeHeadVerdict.Reply(res)
+        http.ExchangeHeadVerdict.Reply(metrics_response())
     }
     ..
 }

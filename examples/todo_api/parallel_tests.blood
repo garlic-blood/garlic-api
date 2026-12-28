@@ -37,7 +37,7 @@ priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
 
 /// One shard: the served pipeline around the shared store, authenticator, rate-limit counters
 /// and cache, tagged with the shard's number.
-priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let index: u64 = Fleet.join()
     try {
         provide {
@@ -177,6 +177,7 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         // A free port: bind one, note it, and let the shards bind it again.
@@ -248,6 +249,7 @@ test "a request handled between another's head and its body doesn't take that ca
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         let probe: std.os.Fd = http.listen(0)?

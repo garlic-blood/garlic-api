@@ -120,3 +120,15 @@ test "stacks built per thread record into one shared histogram" {
     }
     assert series(reg, "/items/{id}", "200").count == 3
 }
+
+test "a store with its own registry records and exports the same histogram" {
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, HttpMetrics.Memory(test_metrics()),
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RequestMetrics, ServeMetrics("/metrics"),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/items/1")).status == 200
+        let body: str = srv.call(http.TestReq.get("/metrics")).body_text()?
+        assert body.contains("http_server_request_duration_seconds_count{http_request_method=\"GET\",http_route=\"/items/{id}\",http_response_status_code=\"200\"} 1\n")
+    }
+}
