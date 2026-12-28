@@ -1,0 +1,58 @@
+/// Serves the benchmark routes on 127.0.0.1:PORT, on one thread per CPU the process may use.
+///
+///     blood build bench_server.main -o /tmp/bench-server
+///     /tmp/bench-server 8300
+///
+/// Each thread accepts its own connections on the port (`SO_REUSEPORT`) with its own copy of the
+/// app, as `mcp.http.serve_parallel` does. Nothing is written to stdout.
+namespace bench_server
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let port: Option<u64> = if args.len() == 1 { (try std.num.parse_u64(args[0])).ok() } else { .None }
+    let .Some(p) = port else {
+        std.sys.Stdio.eprintln("usage: bench_server PORT")
+        return 2
+    }
+    if p == 0 || p > 65535 {
+        std.sys.Stdio.eprintln("bench_server: PORT must be 1 to 65535")
+        return 2
+    }
+    let served: Result<(), std.sys.IoError> = try {
+        provide { std.tasks.PoolTasks } { serve_parallel(p.to_u16(), std.tasks.Tasks.width())? }
+    }
+    if served is .Err(e) {
+        std.sys.Stdio.eprintln("bench_server: ${std.text.show(e)}")
+        return 1
+    }
+    0
+}
+
+/// Serves [[Bench]] on `threads` threads that each listen on `port`.
+pub fn serve_parallel(port: u16, threads: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    scope {
+        let shards: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+        for _ in 0..(if threads == 0 { 1 } else { threads }) {
+            shards.push_linear(fork {
+                let listener: std.os.Fd = http.listen_reuseport(port)?
+                defer { std.sys.Net.close_quiet(move listener) }
+                provide { BenchLive, Bench.App } {
+                    try {
+                        http.serve_on(listener, http.ServeOptions {}, |_: u64| -> http.TickAction { .Continue })?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+                        _ => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "the benchmark routes conflict"),
+                    }
+                }
+            })
+        }
+        let failed: Option<std.sys.IoError> = .None
+        for t in move shards {
+            match std.tasks.Task.join(move t) {
+                .Ok(_) => (),
+                .Err(e) => if failed.is_none() { failed = .Some(e) },
+            }
+        }
+        if failed is .Some(e) { fail e.clone() }
+    }
+}

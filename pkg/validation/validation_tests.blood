@@ -1,0 +1,161 @@
+namespace plasma.validation
+
+priv struct VAddress {
+    street: str,
+    zip: str,
+}
+
+impl Validate for VAddress {
+    fn validate(value: Self, mut e: Errors) {
+        e.required("street", value.street)
+        e.length("zip", value.zip, 5, 5)
+    }
+}
+
+priv struct VLine {
+    sku: str,
+    qty: i64,
+}
+
+impl Validate for VLine {
+    fn validate(value: Self, mut e: Errors) {
+        e.required("sku", value.sku)
+        e.range("qty", value.qty, 1, 99)
+    }
+}
+
+priv struct VOrder {
+    name: str,
+    email: str,
+    site: str,
+    plan: str,
+    address: VAddress,
+    lines: Vec<VLine>,
+}
+
+impl Validate for VOrder {
+    fn validate(value: Self, mut e: Errors) {
+        e.required("name", value.name)
+        e.length("name", value.name, 2, 4)
+        e.email("email", value.email)
+        e.url("site", value.site)
+        e.one_of("plan", value.plan, ["free", "pro"])
+        e.nested("address", value.address)
+        e.each("lines", value.lines)
+        e.count("lines", value.lines.len(), 1, 2)
+    }
+}
+
+priv fn good_order() -> VOrder {
+    VOrder {
+        name: "Ada",
+        email: "ada@example.com",
+        site: "https://example.com/ada",
+        plan: "pro",
+        address: VAddress { street: "1 Main St", zip: "94110" },
+        lines: [VLine { sku: "A1", qty: 1 }],
+    }
+}
+
+test "a valid model passes" {
+    let e: Errors = Errors.new()
+    good_order().validate(mut e)
+    assert e.is_empty()
+    provide { Messages.English } {
+        let ok: bool = try { validate(good_order())?; true } catch { http.Answered { .. } => false }
+        assert ok
+    }
+}
+
+test "violations carry full paths for nested objects and collection items" {
+    let o: VOrder = good_order()
+    o.name = "  "
+    o.address.zip = "941"
+    o.lines = [VLine { sku: "A1", qty: 1 }, VLine { sku: "", qty: 100 }, VLine { sku: "C", qty: 0 }]
+    let e: Errors = Errors.new()
+    o.validate(mut e)
+    let fields: Vec<str> = [v.field.clone() for v in e.violations()]
+    assert fields == ["name", "address.zip", "lines[1].sku", "lines[1].qty", "lines[2].qty", "lines"]
+    assert e.violations()[1].rule == Rule.Length { min: 5, max: 5 }
+    assert e.violations()[5].rule == Rule.MaxLength { max: 2 }
+}
+
+test "empty optional text passes format rules but required catches it" {
+    let o: VOrder = good_order()
+    o.email = ""
+    o.site = ""
+    let e: Errors = Errors.new()
+    o.validate(mut e)
+    assert e.is_empty()
+}
+
+test "length counts characters, not bytes" {
+    let e: Errors = Errors.new()
+    e.length("name", "Zoë", 2, 3)
+    e.length("name", "日本語ab", 2, 4)
+    assert e.len() == 1
+    assert e.violations()[0].rule == Rule.Length { min: 2, max: 4 }
+}
+
+test "email and url reject malformed values" {
+    let e: Errors = Errors.new()
+    for bad in ["ada", "@example.com", "ada@", "a@b@c", "ada @example.com", "ada@exa\nmple.com"] { e.email("email", bad) }
+    assert e.len() == 6
+    let u: Errors = Errors.new()
+    for bad in ["ftp://example.com", "javascript:alert(1)", "https://", "https:///path", "http://exa mple.com", "example.com"] { u.url("site", bad) }
+    assert u.len() == 6
+    let ok: Errors = Errors.new()
+    ok.email("email", "a@b")
+    ok.url("site", "HTTPS://Example.com:8443/x?y=1")
+    assert ok.is_empty()
+}
+
+test "validate fails with an HttpValidationProblemDetails body grouped by field" {
+    let o: VOrder = good_order()
+    o.name = "Adalberto"
+    o.email = "nope"
+    o.plan = "gold"
+    o.lines = []
+    provide { Messages.English } {
+        let res: http.Response = try { validate(o)?; http.Response.status(200) } catch { http.Answered { answer } => answer }
+        assert res.status == 400
+        assert res.content_type == "application/problem+json"
+        let body: str = match res.body { .Text(t) => t, _ => "" }
+        assert body == """
+            {"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,"errors":{"name":["The field name must be a string with a minimum length of 2 and a maximum length of 4."],"email":["The email field is not a valid e-mail address."],"plan":["The plan field must be one of: free, pro."],"lines":["The field lines must have a minimum length of 1."]}}
+            """.trim()
+    }
+}
+
+test "a field with several violations lists every message" {
+    let e: Errors = Errors.new()
+    e.required("name", "")
+    e.min_length("name", "", 2)
+    e.fail("email", "That email is already registered.")
+    provide { Messages.English } {
+        let res: http.Response = validation_problem(e)
+        let body: str = match res.body { .Text(t) => t, _ => "" }
+        assert body.contains("\"errors\":{\"name\":[\"The name field is required.\",\"The field name must have a minimum length of 2.\"],\"email\":[\"That email is already registered.\"]}")
+    }
+}
+
+priv layer FrenchMessages: Messages {
+    fn title() -> str { "Une ou plusieurs erreurs de validation se sont produites." }
+    fn message(field: str, rule: Rule) -> str {
+        match rule {
+            .Required => "Le champ $field est obligatoire.",
+            _ => english_message(field, rule),
+        }
+    }
+}
+
+test "a Messages layer localizes titles and messages" {
+    let e: Errors = Errors.new()
+    e.required("nom", "")
+    provide { FrenchMessages } {
+        let res: http.Response = validation_problem(e)
+        let body: str = match res.body { .Text(t) => t, _ => "" }
+        assert body.contains("\"title\":\"Une ou plusieurs erreurs de validation se sont produites.\"")
+        assert body.contains("\"nom\":[\"Le champ nom est obligatoire.\"]")
+    }
+}

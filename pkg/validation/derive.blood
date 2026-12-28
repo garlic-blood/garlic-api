@@ -1,0 +1,296 @@
+/// `@derive(plasma.validation.Validate)`: validation rules written once, as field attributes,
+/// that both check requests and describe them as JSON Schema, after Effect's `Schema` and .NET's
+/// DataAnnotations:
+///
+///     @derive(std.Json, plasma.validation.Validate)
+///     pub struct NewTodo {
+///         @plasma.validation.Validate(required: true, max_length: 100)
+///         pub title: str = "",
+///         @plasma.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
+///         pub tags: Vec<str> = [],
+///         @plasma.validation.Validate(url: true)
+///         pub link: str = "",
+///     }
+///
+/// The deriver turns the attributes into the type's JSON Schema, emitted as
+/// `fn {T}.json_schema() -> str`, and implements [[Validate]] by checking values against that same
+/// schema, so a published document and the server can't disagree. Checks record the same
+/// [[Rule]]s, and so the same messages, as the [[Errors]] methods of the same names.
+///
+/// The type must also derive `std.Json`: values are checked in their JSON form. Rules apply to the
+/// type's own fields and the items of its lists; a field whose type is another struct is not
+/// checked, so write `impl Validate` by hand and call [[Errors.nested]] when one needs to be.
+namespace plasma.validation
+
+/// The keys `@plasma.validation.Validate(...)` takes on a field.
+pub struct ValidateAttrs {
+    /// .NET `[Required]`: text that isn't blank, or an `Option` that is `Some`.
+    pub required: bool = false,
+    /// Fewest and most characters of text.
+    pub min_length: i64 = 0,
+    pub max_length: i64 = 0,
+    /// Inclusive bounds of an integer. Give both.
+    pub min: i64 = 0,
+    pub max: i64 = 0,
+    /// Fewest and most items of a list.
+    pub min_items: i64 = 0,
+    pub max_items: i64 = 0,
+    /// Text that is an e-mail address, or an absolute `http` or `https` URL.
+    pub email: bool = false,
+    pub url: bool = false,
+    /// Text that is one of these values, separated by `|`, such as `"low|high"`.
+    pub one_of: str = "",
+    /// Rules for each item of a list of text.
+    pub items_required: bool = false,
+    pub items_min_length: i64 = 0,
+    pub items_max_length: i64 = 0,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+@budget(max_steps: 4000000)
+pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+        fail refuse("", "derive plasma.validation.Validate on a struct")
+    }
+    let schema: str = object_schema(s, fields, info.doc)?
+    let check: std.meta.Def = std.meta.declared_use(s, "plasma.validation.internal.check")?
+    let b: std.meta.Builder = std.meta.builder(s)
+    let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let target_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let value: std.meta.Expr = std.meta.param(mut b, 0)
+    let errors: std.meta.Expr = std.meta.param(mut b, 1)
+    let text: std.meta.Expr = std.meta.str_lit(mut b, schema)
+    let call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: check,
+        type_args: [self_ty],
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(value), std.meta.read_arg(text), std.meta.inout_arg(errors)],
+    })
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let schema_body: std.meta.Expr = std.meta.str_lit(mut b, schema)
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [std.meta.ImplFn { name: "validate", overflow: .Default, body: call }] },
+        std.meta.Item.Fn { name: "${info.name}.json_schema", params: [], return_type: str_ty, needs: [], overflow: .Default, body: schema_body },
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+priv fn object_schema(s: std.meta.Schema, fields: Vec<std.meta.Field>, doc: str) -> str fails { std.meta.Refused } {
+    let props: str = ""
+    let required: str = ""
+    for f in fields {
+        if f.private { continue }
+        let (schema, must): (str, bool) = field_schema(s, f)?
+        if !props.is_empty() { props.push(",") }
+        props.push("${q(f.name)}:$schema")
+        if must || f.default is .Required {
+            if !required.is_empty() { required.push(",") }
+            required.push(q(f.name))
+        }
+    }
+    let out: str = "{\"type\":\"object\""
+    if !doc.trim().is_empty() { out.push(",\"description\":${q(doc.trim())}") }
+    out.push(",\"properties\":{$props}")
+    if !required.is_empty() { out.push(",\"required\":[$required]") }
+    out.push("}")
+    out
+}
+
+/// What a field's type is, as far as rules go.
+@derive(Copy, Eq)
+priv enum Kind { Text, Integer, Float, Bool, List, Other }
+
+/// The field's schema with its rules, and whether the rules require it.
+priv fn field_schema(s: std.meta.Schema, f: std.meta.Field) -> (str, bool) fails { std.meta.Refused } {
+    let a: Vec<std.meta.AttrArg> = f.attrs
+    let required: bool = std.meta.attr_bool(a, "required")?
+    let (ty, optional): (std.meta.Ty, bool) = match option_arg(s, f.ty) {
+        .Some(inner) => (inner, true),
+        .None => (f.ty, false),
+    }
+    let (base, kind): (str, Kind) = base_of(s, ty)
+    let extra: str = ""
+    if kind is .Text {
+        let min: i64 = std.meta.attr_int(a, "min_length", 0)?
+        let max: i64 = std.meta.attr_int(a, "max_length", 0)?
+        if required && min < 1 { extra.push(",\"minLength\":1") } else if min > 0 { extra.push(",\"minLength\":$min") }
+        if max > 0 {
+            if max < min { fail refuse(f.name, "max_length is below min_length") }
+            extra.push(",\"maxLength\":$max")
+        }
+        if std.meta.attr_bool(a, "email")? { extra.push(",\"format\":\"email\"") }
+        if std.meta.attr_bool(a, "url")? { extra.push(",\"format\":\"uri\"") }
+        let one_of: str = std.meta.attr_str(a, "one_of", "")?
+        if !one_of.is_empty() {
+            let values: str = ""
+            for v in one_of.split("|") {
+                if !values.is_empty() { values.push(",") }
+                values.push(q(v))
+            }
+            extra.push(",\"enum\":[$values]")
+        }
+    } else {
+        for key in ["min_length", "max_length", "email", "url", "one_of"] {
+            if std.meta.has_attr(a, key)? { fail refuse(f.name, "`$key` applies to text") }
+        }
+    }
+    let has_min: bool = std.meta.has_attr(a, "min")?
+    let has_max: bool = std.meta.has_attr(a, "max")?
+    if has_min || has_max {
+        if !(kind is .Integer) { fail refuse(f.name, "`min` and `max` apply to integers") }
+        if !(has_min && has_max) { fail refuse(f.name, "give both `min` and `max`") }
+        let min: i64 = std.meta.attr_int(a, "min", 0)?
+        let max: i64 = std.meta.attr_int(a, "max", 0)?
+        if max < min { fail refuse(f.name, "max is below min") }
+        extra.push(",\"minimum\":$min,\"maximum\":$max")
+    }
+    if kind is .List {
+        let min: i64 = std.meta.attr_int(a, "min_items", 0)?
+        let max: i64 = std.meta.attr_int(a, "max_items", 0)?
+        if min > 0 { extra.push(",\"minItems\":$min") }
+        if max > 0 {
+            if max < min { fail refuse(f.name, "max_items is below min_items") }
+            extra.push(",\"maxItems\":$max")
+        }
+    } else {
+        for key in ["min_items", "max_items", "items_required", "items_min_length", "items_max_length"] {
+            if std.meta.has_attr(a, key)? { fail refuse(f.name, "`$key` applies to lists") }
+        }
+    }
+    let schema: str = if extra.is_empty() { base } else { "${base[0..base.len() - 1]}$extra}" }
+    if kind is .List { schema = with_item_rules(s, ty, a, schema, f.name)? }
+    if optional && !required { schema = "{\"anyOf\":[$schema,{\"type\":\"null\"}]}" }
+    (schema, required)
+}
+
+/// A list schema whose `items` carry the `items_*` rules, which need a list of text.
+priv fn with_item_rules(s: std.meta.Schema, list: std.meta.Ty, a: Vec<std.meta.AttrArg>, schema: str, field: str) -> str fails { std.meta.Refused } {
+    let required: bool = std.meta.attr_bool(a, "items_required")?
+    let min: i64 = std.meta.attr_int(a, "items_min_length", 0)?
+    let max: i64 = std.meta.attr_int(a, "items_max_length", 0)?
+    if !required && min == 0 && max == 0 { return schema.clone() }
+    let .Named { args, .. } = std.meta.ty_node(s, list) else { return schema.clone() }
+    if args.len() != 1 || !(base_of(s, args[0]).1 is .Text) { fail refuse(field, "`items_*` rules apply to a list of text") }
+    let items: str = "{\"type\":\"string\""
+    if required && min < 1 { items.push(",\"minLength\":1") } else if min > 0 { items.push(",\"minLength\":$min") }
+    if max > 0 { items.push(",\"maxLength\":$max") }
+    items.push("}")
+    schema.replace("\"items\":{\"type\":\"string\"}", "\"items\":$items")
+}
+
+priv fn option_arg(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Ty> {
+    let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
+    if std.meta.def_info(s, def).path == "std.Option" && args.len() == 1 { .Some(args[0]) } else { .None }
+}
+
+/// The plain schema of `t` and its kind. Types of the app's own are `$ref`s into
+/// `#/components/schemas`, where `plasma.openapi` puts them.
+priv fn base_of(s: std.meta.Schema, t: std.meta.Ty) -> (str, Kind) {
+    match std.meta.ty_node(s, t) {
+        .Bool | .Scalar { kind: .Bool } => ("{\"type\":\"boolean\"}", Kind.Bool),
+        .Str | .Text { .. } => ("{\"type\":\"string\"}", Kind.Text),
+        .Scalar { kind } => match kind {
+            .F16 | .F32 | .F64 => ("{\"type\":\"number\"}", Kind.Float),
+            .U8 | .U16 | .U32 | .U64 => ("{\"type\":\"integer\",\"minimum\":0}", Kind.Integer),
+            _ => ("{\"type\":\"integer\"}", Kind.Integer),
+        },
+        .Named { def, args } => {
+            let i: std.meta.DefInfo = std.meta.def_info(s, def)
+            if i.path == "std.Vec" && args.len() == 1 { return ("{\"type\":\"array\",\"items\":${base_of(s, args[0]).0}}", Kind.List) }
+            if i.path == "std.Option" && args.len() == 1 { return ("{\"anyOf\":[${base_of(s, args[0]).0},{\"type\":\"null\"}]}", Kind.Other) }
+            if i.path.starts_with("std.") || i.path.starts_with("http.") || !args.is_empty() { return ("{}", Kind.Other) }
+            ("{\"$$ref\":${q("#/components/schemas/${i.name}")}}", Kind.Other)
+        },
+        _ => ("{}", Kind.Other),
+    }
+}
+
+priv fn q(text: str) -> str { std.json.encode(text) }
+
+// ── The check the derived `validate` calls ──────────────────────────────────────────────────
+
+/// Checks `value` against `schema`, the text `@derive(Validate)` emitted, recording what it
+/// breaks in `errors`. Referenced by derived [[Validate]] impls.
+pub fn plasma.validation.internal.check<T: std.Json>(value: T, schema: str, mut errors: Errors) {
+    let rules: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(schema)
+    let encoded: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(std.json.encode(value))
+    let .Ok(r) = rules else { return }
+    let .Ok(v) = encoded else { return }
+    let required: Vec<str> = []
+    if json_field(r, "required") is .Some(list) {
+        for i in 0..list.len() {
+            if (try list.at(i)).ok() is .Some(item) && item.as_str() is .Some(name) { required.push(name) }
+        }
+    }
+    let .Some(props) = json_field(r, "properties") else { return }
+    let .Object { keys, values } = props else { return }
+    for i in 0..std.buf.len(keys) {
+        let name: str = std.buf.get(keys, i).clone()
+        let given: std.json.Value = json_field(v, name) ?? std.json.Value.Null
+        check_value(mut errors, name, given, std.buf.get(values, i).clone(), required.contains(name))
+    }
+}
+
+priv fn check_value(mut e: Errors, path: str, v: std.json.Value, schema: std.json.Value, required: bool) {
+    if v.is_null() {
+        if required { e.add(path, .Required) }
+        return
+    }
+    let r: std.json.Value = schema.clone()
+    if json_field(schema, "anyOf") is .Some(any) && (try any.at(0)).ok() is .Some(first) { r = first }
+    if v.as_str() is .Some(text) {
+        let min: Option<u64> = json_u64(r, "minLength")
+        let max: Option<u64> = json_u64(r, "maxLength")
+        if text.trim().is_empty() {
+            if (min ?? 0) >= 1 { e.add(path, .Required) }
+            return
+        }
+        match (min, max) {
+            (.Some(lo), .Some(hi)) => e.length(path, text, lo, hi),
+            (.Some(lo), .None) => if lo > 1 { e.min_length(path, text, lo) },
+            (.None, .Some(hi)) => e.max_length(path, text, hi),
+            _ => (),
+        }
+        if json_field(r, "format") is .Some(f) {
+            if f.as_str() == .Some("email") { e.email(path, text) }
+            if f.as_str() == .Some("uri") { e.url(path, text) }
+        }
+        if json_field(r, "enum") is .Some(allowed) {
+            let list: Vec<str> = []
+            for i in 0..allowed.len() {
+                if (try allowed.at(i)).ok() is .Some(a) && a.as_str() is .Some(s) { list.push(s) }
+            }
+            e.one_of(path, text, list)
+        }
+    } else if v.is_number() {
+        if json_field(r, "minimum") is .Some(lo) && json_field(r, "maximum") is .Some(hi) && v.as_i64() is .Some(n) && lo.as_i64() is .Some(a) && hi.as_i64() is .Some(b) {
+            e.range(path, n, a, b)
+        }
+    } else if v.is_array() {
+        let min: Option<u64> = json_u64(r, "minItems")
+        let max: Option<u64> = json_u64(r, "maxItems")
+        if min.is_some() || max.is_some() { e.count(path, v.len(), min ?? 0, max ?? std.u64.MAX) }
+        if json_field(r, "items") is .Some(items) {
+            for i in 0..v.len() {
+                if (try v.at(i)).ok() is .Some(item) { check_value(mut e, "$path[$i]", item, items, false) }
+            }
+        }
+    }
+}
+
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+priv fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if json_field(v, key) is .Some(n) { n.as_u64() } else { .None }
+}

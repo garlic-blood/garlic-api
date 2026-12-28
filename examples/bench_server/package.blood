@@ -1,0 +1,8 @@
+Package {
+    name: "bench_server"
+    version: "0.1.0"
+    entry: "bench_server.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

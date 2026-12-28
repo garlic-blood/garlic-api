@@ -1,0 +1,201 @@
+/// The routes of two public web-framework benchmarks, built the way an app would: routing,
+/// binding and responses from `@derive(http.Api)`.
+///
+/// - HttpArena (http-arena.com) HTTP/1.1 profiles: `baseline` (`/baseline11`) and `json`
+///   (`/json`).
+/// - the-benchmarker/web-frameworks, v2 contract: `/`, `/user/{id}`, `/serialization` and
+///   `/deserialization`. Its `/upload` route is left out: Blood's `http` has no multipart parser.
+namespace bench_server
+
+@derive(http.Api)
+pub service Bench {
+    // ── HttpArena ───────────────────────────────────────────────────────────────────────────
+
+    /// The sum of `a` and `b`, as text.
+    @http.get(path: "/baseline11")
+    @http.query_params(a, b)
+    fn baseline(a: i64, b: i64) -> str
+
+    /// The sum of `a`, `b` and the integer in the body, as text. The body may be chunked.
+    @http.post(path: "/baseline11")
+    @http.query_params(a, b)
+    @http.raw_body(body)
+    fn baseline_post(a: i64, b: i64, body: Vec<u8>) -> str fails { http.Answered }
+
+    /// The JSON document in the body with every array, at every depth, reversed and then
+    /// rotated right by `k`.
+    @http.post(path: "/json", max_body: 2097152)
+    @http.query_params(k)
+    @http.raw_body(body)
+    fn json(k: u64, body: Vec<u8>) -> http.Response fails { http.Answered }
+
+    // ── the-benchmarker v2 ──────────────────────────────────────────────────────────────────
+
+    @http.get(path: "/")
+    fn root() -> http.Response
+
+    /// `{"id": id}` for an ID of exactly eight ASCII digits.
+    @http.get(path: "/user/{id}")
+    fn user(id: str) -> http.Response fails { http.Answered }
+
+    @http.post(path: "/user")
+    fn create_user() -> http.Response
+
+    /// 100 copies of `{"seed": seed}`, built on every request.
+    @http.get(path: "/serialization")
+    @http.request(req)
+    fn serialization(req: http.Request) -> http.Response fails { http.Answered }
+
+    /// The count and sum of the `id`s of exactly 100 items.
+    @http.post(path: "/deserialization")
+    @http.request(req)
+    fn deserialization(req: http.Request) -> http.Response fails { http.Answered }
+}
+
+@derive(std.Json)
+priv struct UserId { id: str }
+
+@derive(std.Json)
+priv struct Seeded { seed: str }
+
+@derive(Copy, std.Json)
+priv struct Summary { count: u64, checksum: u64 }
+
+pub layer BenchLive: Bench {
+    fn baseline(a: i64, b: i64) -> str { "${a + b}" }
+
+    fn baseline_post(a: i64, b: i64, body: Vec<u8>) -> str fails { http.Answered } {
+        let text: str = (try std.text.from_utf8(body)).ok() ?? ""
+        let n: i64 = (try std.text.parse_i64(text.trim())).ok() ?? fail bad_request()
+        "${a + b + n}"
+    }
+
+    fn json(k: u64, body: Vec<u8>) -> http.Response fails { http.Answered } {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(body, 64)
+        let .Ok(doc) = parsed else { fail bad_request() }
+        http.Response.text(200, reorder(doc, k).encode()).with_content_type("application/json")
+    }
+
+    fn root() -> http.Response { http.Response.empty(200) }
+
+    fn user(id: str) -> http.Response fails { http.Answered } {
+        if id.len() != 8 { fail bad_request() }
+        for i in 0..8 {
+            let b: u8 = id.byte(i)
+            if b < '0' || b > '9' { fail bad_request() }
+        }
+        http.Response.json(200, UserId { id: id.clone() })
+    }
+
+    fn create_user() -> http.Response { http.Response.empty(200) }
+
+    fn serialization(req: http.Request) -> http.Response fails { http.Answered } {
+        let pairs: Vec<(str, str)> = query_pairs(req.query()) ?? fail bad_request()
+        if pairs.len() != 1 || pairs[0].0 != "seed" { fail bad_request() }
+        let seed: str = pairs[0].1.clone()
+        if seed.len() != 8 { fail bad_request() }
+        for i in 0..8 {
+            let b: u8 = seed.byte(i)
+            if b < 'a' || b > 'z' { fail bad_request() }
+        }
+        let out: Vec<Seeded> = []
+        for _ in 0..100 { out.push(Seeded { seed: seed.clone() }) }
+        http.Response.json(200, out)
+    }
+
+    fn deserialization(req: http.Request) -> http.Response fails { http.Answered } {
+        if !json_media_type(req.header("Content-Type") ?? "") { fail http.Answered { answer: http.Response.status_problem(415) } }
+        if req.query().len() > 0 { fail bad_request() }
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode_value_bytes(req.body_bytes(), 64)
+        let .Ok(doc) = parsed else { fail bad_request() }
+        let .Some(items) = (try doc.get("items")).ok() else { fail bad_request() }
+        if !items.is_array() || items.len() != 100 { fail bad_request() }
+        let sum: u64 = 0
+        for i in 0..100 {
+            let .Some(item) = (try items.at(i)).ok() else { fail bad_request() }
+            let .Some(id) = (try item.get("id")).ok() else { fail bad_request() }
+            let .Some(n) = integral(id) else { fail bad_request() }
+            sum += n
+        }
+        http.Response.json(200, Summary { count: 100, checksum: sum })
+    }
+}
+
+priv fn bad_request() -> http.Answered { http.Answered { answer: http.Response.status_problem(400) } }
+
+/// `v` with every array reversed and then rotated right by `k`, at every depth.
+pub fn reorder(v: std.json.Value, k: u64) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let n: u64 = std.buf.len(items)
+            let out: buf<std.json.Value> = std.buf.filled(n, std.json.Value.Null)
+            let r: u64 = if n < 2 { 0 } else { k % n }
+            for j in 0..n {
+                // Reversed, item i is items[n - 1 - i]; rotated right by r, slot j holds item j - r.
+                let i: u64 = if n < 2 { j } else { (j + n - r) % n }
+                let from: u64 = if n < 2 { j } else { n - 1 - i }
+                std.buf.set(mut out, j, reorder(std.buf.get(items, from), k))
+            }
+            std.json.Value.List { items: out }
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(values)
+            let out: buf<std.json.Value> = std.buf.filled(n, std.json.Value.Null)
+            for j in 0..n { std.buf.set(mut out, j, reorder(std.buf.get(values, j), k)) }
+            std.json.Value.Object { keys: keys.clone(), values: out }
+        },
+        other => other.clone(),
+    }
+}
+
+/// The query's name-value pairs, percent-decoded, or `.None` when one doesn't decode.
+pub fn query_pairs(query: [u8]) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    if query.len() == 0 { return .Some(out) }
+    let text: str = (try std.text.from_utf8_slice(query)).ok() ?? return .None
+    for part in text.split("&") {
+        let (name, value): (str, str) = match (try part.find("=")).ok() {
+            .Some(at) => (part[0..at].clone(), part[at + 1..].clone()),
+            .None => (part.clone(), ""),
+        }
+        out.push((percent_decode(name)?, percent_decode(value)?))
+    }
+    .Some(out)
+}
+
+priv fn percent_decode(s: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi: u8 = std.enc.hex_nibble(s.byte(i + 1))?
+            let lo: u8 = std.enc.hex_nibble(s.byte(i + 2))?
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(if b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+/// JSON media types the-benchmarker requires: `application/json`, any `+json` suffix, and the
+/// legacy `text/x-json` and `application/jsonrequest`, with or without parameters.
+pub fn json_media_type(content_type: str) -> bool {
+    let essence: str = std.text.ascii_lower_str((content_type.split(";")[0]).trim())
+    let .Some(slash) = (try essence.find("/")).ok() else { return false }
+    if slash == 0 || slash + 1 >= essence.len() { return false }
+    essence == "application/json" || essence == "text/x-json" || essence == "application/jsonrequest" || essence.ends_with("+json")
+}
+
+/// An integral JSON number from 0 to 1,000,000: `2` and `2.0` count, `2.5`, strings and
+/// `null` don't.
+pub fn integral(v: std.json.Value) -> Option<u64> {
+    if !v.is_number() { return .None }
+    let f: f64 = v.as_f64()?
+    if f < 0.0 || f > 1_000_000.0 || f != f.floor() { return .None }
+    .Some(f.to_u64())
+}

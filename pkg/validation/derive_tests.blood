@@ -1,0 +1,55 @@
+namespace plasma.validation
+
+/// A to-do to create.
+@derive(std.Json, Validate)
+pub struct Draft {
+    /// What to do.
+    @plasma.validation.Validate(required: true, max_length: 10)
+    pub title: str = "",
+    @plasma.validation.Validate(max_items: 2, items_required: true, items_max_length: 3)
+    pub tags: Vec<str> = [],
+    @plasma.validation.Validate(url: true)
+    pub link: str = "",
+    @plasma.validation.Validate(email: true)
+    pub owner: Option<str> = .None,
+    @plasma.validation.Validate(min: 1, max: 5)
+    pub priority: i64 = 3,
+    @plasma.validation.Validate(one_of: "low|high")
+    pub level: str = "low",
+    @plasma.validation.Validate(required: true)
+    pub due: Option<str> = .None,
+}
+
+priv fn problems(d: Draft) -> Vec<Violation> {
+    let e: Errors = Errors.new()
+    d.validate(mut e)
+    e.violations()
+}
+
+test "a valid draft passes" {
+    assert problems(Draft { title: "Ship", tags: ["a", "bcd"], link: "https://x.example", owner: .Some("a@b.c"), priority: 5, level: "high", due: .Some("today") }) == []
+}
+
+test "each rule records the violation its Errors method would" {
+    let got: Vec<Violation> = problems(Draft { title: "   ", tags: ["", "toolong", "x"], link: "ftp://x", owner: .Some("nope"), priority: 9, level: "mid" })
+    assert got == [
+        Violation { field: "title", rule: .Required },
+        Violation { field: "tags", rule: .MaxLength { max: 2 } },
+        Violation { field: "tags[0]", rule: .Required },
+        Violation { field: "tags[1]", rule: .Length { min: 1, max: 3 } },
+        Violation { field: "link", rule: .Url },
+        Violation { field: "owner", rule: .Email },
+        Violation { field: "priority", rule: .Range { min: 1, max: 5 } },
+        Violation { field: "level", rule: .OneOf { allowed: ["low", "high"] } },
+        Violation { field: "due", rule: .Required },
+    ]
+    // Length counts characters, not bytes, and the bound is inclusive.
+    assert problems(Draft { title: "ééééééééééé", due: .Some("x") }) == [Violation { field: "title", rule: .Length { min: 1, max: 10 } }]
+    assert problems(Draft { title: "éééééééééé", due: .Some("x") }) == []
+    // An absent optional value passes its other rules.
+    assert problems(Draft { title: "a", due: .Some("x"), owner: .None }) == []
+}
+
+test "the JSON Schema states the same rules" {
+    assert Draft.json_schema() == r##"{"type":"object","description":"A to-do to create.","properties":{"title":{"type":"string","minLength":1,"maxLength":10},"tags":{"type":"array","items":{"type":"string","minLength":1,"maxLength":3},"maxItems":2},"link":{"type":"string","format":"uri"},"owner":{"anyOf":[{"type":"string","format":"email"},{"type":"null"}]},"priority":{"type":"integer","minimum":1,"maximum":5},"level":{"type":"string","enum":["low","high"]},"due":{"type":"string","minLength":1}},"required":["title","due"]}"##
+}

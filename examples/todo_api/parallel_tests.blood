@@ -1,0 +1,201 @@
+namespace todo_api
+
+/// Shards [[parallel_shard]] starts in the test.
+priv const SHARDS: u64 = 4
+
+/// The test's shards: numbers each one as it starts, and stops them all when asked.
+priv shareable service Fleet {
+    fn join() -> u64
+    fn stop()
+    fn stopping() -> bool
+}
+
+priv layer Fleet.Live: Fleet {
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn join() -> u64 { started.fetch_add(1, std.sync.Ordering.AcqRel) }
+    fn stop() { stopped.store(true, std.sync.Ordering.Release) }
+    fn stopping() -> bool { stopped.load(std.sync.Ordering.Acquire) }
+}
+
+/// Stops its shard's reactor once [[Fleet.stop]] is called.
+priv layer StopWhenAsked: http.Ticker needs { Fleet } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if Fleet.stopping() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+/// Names the shard that answered in `X-Shard`.
+priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if (try http.ResponseHead.with_header(head.clone(), "X-Shard", "$index")) is .Ok(h) { head = h }
+        http.Exchange.on_send(meta, mut head)
+    }
+    ..
+}
+
+/// One shard: the served pipeline around the shared store, authenticator and rate-limit
+/// counters, tagged with the shard's number.
+priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let index: u64 = Fleet.join()
+    try {
+        provide {
+            plasma.authz.Caller.Slot,
+            TodosApp,
+            http.Exchange.FromApp,
+            plasma.authz.Authorize(Todos.contract(), authorization()),
+            plasma.harden.RateLimit(Todos.contract(), rate_limits()),
+            ShardTag(index),
+            http.SseHub.None,
+            StopWhenAsked,
+        } {
+            plasma.host.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 })?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+    }
+}
+
+/// One answer: its status, the shard that sent it, and its body.
+priv struct Answer {
+    status: u16,
+    shard: str,
+    body: str,
+}
+
+/// Waits up to a second for the shards to accept connections on loopback `port`.
+priv fn wait_ready(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        let attempt: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(loopback(port), .None)
+        match attempt {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            },
+            .Err(e) => {
+                tries += 1
+                if tries >= 200 { fail e }
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+    }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port) }
+
+/// Sends `request` on a new connection to loopback `port` and reads the whole answer.
+priv fn call(port: u16, request: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(loopback(port), .None)?
+    defer { std.sys.Net.close_quiet(move cli) }
+    std.sys.Net.send(cli, std.bytes.of_str(request))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(cli, mut rx, 4096)? == 0 { break }
+    }
+    let text: str = rx.to_str() ?? ""
+    let bytes: [u8] = text
+    let status: u64 = if bytes.len() >= 12 { (try std.num.parse_u64(text[9..12].clone())).ok() ?? 0 } else { 0 }
+    let shard: str = ""
+    let body: str = ""
+    let lines: Vec<str> = std.text.split(text, "\r\n")
+    let in_body: bool = false
+    for i in 1..lines.len() {
+        if in_body {
+            body = std.text.join([l.clone() for l in lines[i..lines.len()]], "\r\n")
+            break
+        }
+        if lines[i].is_empty() { in_body = true } else if std.text.ascii_lower_str(lines[i]).starts_with("x-shard: ") { shard = lines[i][9..lines[i].len()].clone() }
+    }
+    Answer { status: status.to_u16(), shard, body }
+}
+
+priv fn post_todo(port: u16, token: str, title: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let json: str = "{\"title\":${std.json.encode(title)}}"
+    call(port, "POST /api/todos HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $token\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json")?
+}
+
+priv fn list_todos(port: u16, token: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    call(port, "GET /api/todos HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $token\r\nConnection: close\r\n\r\n")?
+}
+
+/// What the client saw.
+priv struct Seen {
+    created: Vec<u16> = [],
+    over_limit: u16 = 0,
+    listed: Vec<u16> = [],
+    /// How many to-dos each list answer held.
+    counts: Vec<u64> = [],
+    shards: Vec<str> = [],
+}
+
+priv fn note_shard(mut seen: Seen, shard: str) {
+    if !seen.shards.contains(shard) { seen.shards.push(shard.clone()) }
+}
+
+/// Writes up to the limit, one write past it, then lists from new connections until every
+/// shard has answered.
+priv fn drive(port: u16, token: str) -> Seen needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    wait_ready(port)?
+    let seen: Seen = Seen {}
+    // `rate_limits()` lets a caller write 20 times a minute, wherever the write lands.
+    for i in 0u64..20 {
+        let a: Answer = post_todo(port, token, "t$i")?
+        seen.created.push(a.status)
+        note_shard(mut seen, a.shard)
+    }
+    let late: Answer = post_todo(port, token, "late")?
+    seen.over_limit = late.status
+    note_shard(mut seen, late.shard)
+    // Each address may make 100 requests a minute; 21 are used.
+    for _ in 0u64..60 {
+        if seen.shards.len() == SHARDS && seen.listed.len() >= 8 { break }
+        let a: Answer = list_todos(port, token)?
+        seen.listed.push(a.status)
+        seen.counts.push(std.text.split(a.body, "\"id\":").len() - 1)
+        note_shard(mut seen, a.shard)
+    }
+    seen
+}
+
+test "serve_parallel: every shard answers from one store and one rate limit" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        Fleet.Live,
+    } {
+        // A free port: bind one, note it, and let the shards bind it again.
+        let probe: std.os.Fd = http.listen(0)?
+        let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port != 0
+        let ada: str = token("ada", [], ["todos:write"])?
+        let seen: Seen = scope {
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
+            let client: std.tasks.Task<Seen, std.sys.IoError> = fork {
+                defer { Fleet.stop() }
+                drive(port, ada)?
+            }
+            let driven: Result<Seen, std.sys.IoError> = std.tasks.Task.join(move client)
+            let served: Result<(), std.sys.IoError> = std.tasks.Task.join(move server)
+            if served is .Err(e) { fail e }
+            driven?
+        }
+        assert seen.created == [201u16 for _ in 0u64..20]
+        // The 21st write is refused however the kernel spread the 20 before it.
+        assert seen.over_limit == 429
+        assert seen.listed.len() >= 8
+        for s in seen.listed { assert s == 200 }
+        // Every list, from whichever shard, holds all 20 to-dos.
+        for n in seen.counts { assert n == 20 }
+        assert seen.shards.len() == SHARDS
+    }
+}

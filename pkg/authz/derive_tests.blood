@@ -1,0 +1,71 @@
+namespace plasma.authz
+
+@derive(Copy)
+priv struct Editors {}
+
+impl PolicyType for Editors {
+    fn policy() -> Policy { Policy.named("editors").require_role(["editor"]) }
+}
+
+@derive(Copy)
+priv struct WriteScope {}
+
+impl PolicyType for WriteScope {
+    fn policy() -> Policy { Policy.named("write").require_scope(["docs:write"]) }
+}
+
+/// Every operation needs `Editors`, `publish` also `WriteScope`, and `preview` is open.
+@derive(http.Api, Authorization)
+@http.api(prefix: "/docs")
+@plasma.authz.require(policy: Editors)
+pub service AzDocs {
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+
+    @http.get(path: "/{id}")
+    fn get(id: u64) -> str
+
+    @http.post(path: "/{id}/publish")
+    @plasma.authz.require(policy: WriteScope)
+    fn publish(id: u64) -> ()
+
+    @http.get(path: "/{id}/preview")
+    @plasma.authz.anonymous
+    fn preview(id: u64) -> str
+}
+
+/// No service-level policy: the fallback covers what the attributes don't.
+@derive(http.Api, Authorization)
+pub service AzPlain {
+    @http.get(path: "/a")
+    fn a() -> str
+
+    @http.put(path: "/a")
+    @plasma.authz.require(policy: WriteScope)
+    fn put_a() -> ()
+}
+
+test "attributes become rules, with each policy listed once" {
+    let options: AuthorizationOptions = AzDocs.authorization()
+    assert options.policies == [Editors.policy(), WriteScope.policy()]
+    assert options.rules == [
+        require_operation("get", "editors"),
+        require_operation("publish", "write"),
+        require_operation("publish", "editors"),
+        allow_anonymous("preview"),
+    ]
+    assert_plan(AzDocs.contract(), options, "GET     /docs/health       anonymous
+GET     /docs/{id}         editors (roles: editor)
+GET     /docs/{id}/preview anonymous
+POST    /docs/{id}/publish write (scopes: docs:write), editors (roles: editor)
+")?
+}
+
+test "operations without attributes keep the fallback" {
+    assert_plan(AzPlain.contract(), AzPlain.authorization(), "GET     /a authenticated
+PUT     /a write (scopes: docs:write)
+")?
+    let open: AuthorizationOptions = AzPlain.authorization()
+    open.fallback = .Anonymous
+    assert Plan.compile(AzPlain.contract(), open)?.requirement(.Get, "/a") == .Anonymous
+}

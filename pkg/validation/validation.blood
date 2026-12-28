@@ -1,0 +1,280 @@
+/// Request validation in the style of ASP.NET Core minimal APIs (`Microsoft.Extensions.Validation`).
+///
+/// A type implements [[Validate]] by recording [[Rule]] violations into [[Errors]], the way .NET
+/// types carry `[Required]`, `[StringLength]` or `[Range]` attributes. A handler runs
+/// `plasma.validation.validate(input)?` first: when anything is wrong it fails with a `400` RFC 9457
+/// response whose `errors` member maps each field to its messages, the shape of .NET's
+/// `HttpValidationProblemDetails`. Messages come from the [[Messages]] service, so an app
+/// localizes them by providing its own layer, and rules that need services (a database lookup,
+/// like .NET 11's async validators) add to the same [[Errors]] from the handler.
+namespace plasma.validation
+
+/// One validation rule a value broke. [[Messages]] turns it into text.
+@derive(Eq, Show)
+pub enum Rule {
+    /// .NET `[Required]`: absent, or empty after trimming.
+    Required,
+    /// .NET `[StringLength(max, MinimumLength = min)]`, counted in characters.
+    Length { min: u64, max: u64 },
+    /// .NET `[MinLength]` on text or a collection.
+    MinLength { min: u64 },
+    /// .NET `[MaxLength]` on text or a collection.
+    MaxLength { max: u64 },
+    /// .NET `[Range(min, max)]`, inclusive.
+    Range { min: i64, max: i64 },
+    /// .NET `[EmailAddress]`.
+    Email,
+    /// .NET `[Url]`, limited to `http` and `https`.
+    Url,
+    /// .NET `[AllowedValues]`.
+    OneOf { allowed: Vec<str> },
+    /// A rule with its own message, such as one checked against a database.
+    Custom(str),
+}
+
+/// A field and the rule it broke. `field` is the full path, such as `items[0].name`.
+@derive(Eq, Show)
+pub struct Violation {
+    pub field: str,
+    pub rule: Rule,
+}
+
+/// The violations found so far, under a path prefix for nested objects.
+pub struct Errors {
+    priv prefix: str = "",
+    priv items: Vec<Violation> = [],
+}
+
+/// A type that checks itself. Implementations only record violations; they don't fail.
+/// Derive it to write the rules as field attributes; see `derive.blood`.
+@deriver(
+    plasma.validation.derive_validate,
+    attrs: plasma.validation.ValidateAttrs,
+    outputs: ["default", "fn {T}.json_schema"],
+    uses: [plasma.validation.internal.check],
+)
+pub trait Validate {
+    fn validate(value: Self, mut errors: Errors)
+}
+
+/// No violations, at the root path.
+pub fn Errors.new() -> Errors { Errors {} }
+
+/// Whether nothing was recorded.
+pub fn Errors.is_empty(e: Errors) -> bool { e.items.is_empty() }
+
+/// How many violations were recorded.
+pub fn Errors.len(e: Errors) -> u64 { e.items.len() }
+
+/// The recorded violations, in the order they were found.
+pub fn Errors.violations(e: Errors) -> Vec<Violation> { e.items.clone() }
+
+/// Records that `field` broke `rule`.
+pub fn Errors.add(mut e: Errors, field: str, move rule: Rule) {
+    let path: str = e.path(field)
+    e.items.push(Violation { field: path, rule })
+}
+
+/// Records a violation with its own message, for rules no [[Rule]] covers.
+pub fn Errors.fail(mut e: Errors, field: str, message: str) {
+    e.add(field, move Rule.Custom(message.clone()))
+}
+
+priv fn Errors.path(e: Errors, field: str) -> str {
+    if e.prefix.is_empty() { return field.clone() }
+    if field.is_empty() { return e.prefix.clone() }
+    "${e.prefix}.$field"
+}
+
+/// Validates `value` as the object at `field`, recording its violations as `field.child`.
+pub fn Errors.nested<T: Validate>(mut e: Errors, field: str, value: T) {
+    let child: Errors = Errors { prefix: e.path(field) }
+    value.validate(mut child)
+    for v in move child.items { e.items.push(move v) }
+}
+
+/// Validates each item of `values` as `field[i]`.
+pub fn Errors.each<T: Validate>(mut e: Errors, field: str, values: [T]) {
+    let base: str = e.path(field)
+    for i in 0..values.len() {
+        let child: Errors = Errors { prefix: "$base[$i]" }
+        values[i].validate(mut child)
+        for v in move child.items { e.items.push(move v) }
+    }
+}
+
+/// `[Required]` on text: present and not only whitespace.
+pub fn Errors.required(mut e: Errors, field: str, value: str) {
+    if value.trim().is_empty() { e.add(field, .Required) }
+}
+
+/// `[Required]` on an optional value.
+pub fn Errors.required_some<T>(mut e: Errors, field: str, value: Option<T>) {
+    if value.is_none() { e.add(field, .Required) }
+}
+
+/// `[StringLength]`: between `min` and `max` characters inclusive. Empty text passes, as in
+/// .NET; combine with [[Errors.required]] to refuse it.
+pub fn Errors.length(mut e: Errors, field: str, value: str, min: u64, max: u64) {
+    if value.is_empty() { return }
+    let n: u64 = char_count(value)
+    if n < min || n > max { e.add(field, .Length { min, max }) }
+}
+
+/// `[MinLength]` on text, in characters.
+pub fn Errors.min_length(mut e: Errors, field: str, value: str, min: u64) {
+    if char_count(value) < min { e.add(field, .MinLength { min }) }
+}
+
+/// `[MaxLength]` on text, in characters.
+pub fn Errors.max_length(mut e: Errors, field: str, value: str, max: u64) {
+    if char_count(value) > max { e.add(field, .MaxLength { max }) }
+}
+
+/// `[MinLength]`/`[MaxLength]` on a collection of `count` items.
+pub fn Errors.count(mut e: Errors, field: str, count: u64, min: u64, max: u64) {
+    if count < min { e.add(field, .MinLength { min }) } else if count > max { e.add(field, .MaxLength { max }) }
+}
+
+/// `[Range]` on a signed number, inclusive.
+pub fn Errors.range(mut e: Errors, field: str, value: i64, min: i64, max: i64) {
+    if value < min || value > max { e.add(field, .Range { min, max }) }
+}
+
+/// `[Range]` on an unsigned number, inclusive.
+pub fn Errors.range_u64(mut e: Errors, field: str, value: u64, min: u64, max: u64) {
+    if value < min || value > max { e.add(field, .Range { min: min.to_i64(), max: max.to_i64() }) }
+}
+
+/// `[EmailAddress]`. Empty text passes, as in .NET.
+pub fn Errors.email(mut e: Errors, field: str, value: str) {
+    if !value.is_empty() && !is_email(value) { e.add(field, .Email) }
+}
+
+/// `[Url]` for absolute `http` and `https` URLs. Empty text passes, as in .NET.
+pub fn Errors.url(mut e: Errors, field: str, value: str) {
+    if !value.is_empty() && !is_http_url(value) { e.add(field, .Url) }
+}
+
+/// `[AllowedValues]`: one of `allowed`, compared exactly.
+pub fn Errors.one_of(mut e: Errors, field: str, value: str, allowed: [str]) {
+    for a in allowed {
+        if a == value { return }
+    }
+    let list: Vec<str> = []
+    for a in allowed { list.push(a.clone()) }
+    e.add(field, .OneOf { allowed: list })
+}
+
+/// Fails with a `400` validation problem when anything was recorded.
+pub fn Errors.check(e: Errors) needs { Messages } fails { http.Answered } {
+    if e.items.is_empty() { return }
+    fail http.Answered { answer: validation_problem(e) }
+}
+
+/// Validates `value` and fails with a `400` validation problem when it breaks any rule. The
+/// first line of a handler that takes a request body, as .NET runs validation before the
+/// endpoint.
+pub fn validate<T: Validate>(value: T) needs { Messages } fails { http.Answered } {
+    let e: Errors = Errors.new()
+    value.validate(mut e)
+    e.check()?
+}
+
+/// The RFC 9110 section .NET's `HttpValidationProblemDetails` points its `type` at.
+pub const VALIDATION_PROBLEM_TYPE: str = "https://tools.ietf.org/html/rfc9110#section-15.5.1"
+
+/// The `400 application/problem+json` answer listing every violation in `e`, grouped by field in
+/// the order fields first failed.
+pub fn validation_problem(e: Errors) -> http.Response needs { Messages } {
+    let fields: Vec<str> = []
+    for v in e.items {
+        if !fields.contains(v.field) { fields.push(v.field.clone()) }
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("{\"type\":${std.json.encode(VALIDATION_PROBLEM_TYPE)},\"title\":${std.json.encode(Messages.title())},\"status\":400,\"errors\":{")
+    for i in 0..fields.len() {
+        if i > 0 { body.push_str(",") }
+        body.push_str("${std.json.encode(fields[i])}:[")
+        let first: bool = true
+        for v in e.items {
+            if v.field != fields[i] { continue }
+            if !first { body.push_str(",") }
+            first = false
+            body.push_str(std.json.encode(Messages.message(v.field, v.rule)))
+        }
+        body.push_str("]")
+    }
+    body.push_str("}}")
+    http.Response.text(400, body.to_str() ?? "{}").with_content_type(http.PROBLEM_MEDIA_TYPE)
+}
+
+/// Turns violations into text. The default speaks English with .NET's DataAnnotations wording;
+/// provide another layer to localize, as .NET 11 does through `IStringLocalizer`.
+pub shareable service Messages default Messages.English {
+    /// The problem's `title`.
+    fn title() -> str
+    /// The message for `field` breaking `rule`. `field` is the full path.
+    fn message(field: str, rule: Rule) -> str
+}
+
+/// English messages worded like .NET's DataAnnotations defaults.
+pub layer Messages.English: Messages {
+    fn title() -> str { "One or more validation errors occurred." }
+
+    fn message(field: str, rule: Rule) -> str { english_message(field, rule) }
+}
+
+/// The English message for `field` breaking `rule`, for layers that translate only some rules.
+pub fn english_message(field: str, rule: Rule) -> str {
+    match rule {
+        .Required => "The $field field is required.",
+        .Length { min, max } => if min == 0 {
+            "The field $field must be a string with a maximum length of $max."
+        } else {
+            "The field $field must be a string with a minimum length of $min and a maximum length of $max."
+        },
+        .MinLength { min } => "The field $field must have a minimum length of $min.",
+        .MaxLength { max } => "The field $field must have a maximum length of $max.",
+        .Range { min, max } => "The field $field must be between $min and $max.",
+        .Email => "The $field field is not a valid e-mail address.",
+        .Url => "The $field field is not a valid fully-qualified http or https URL.",
+        .OneOf { allowed } => "The $field field must be one of: ${std.text.join(allowed, ", ")}.",
+        .Custom(message) => message.clone(),
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// One `@` with text on both sides, and no whitespace or control characters anywhere. Like
+/// .NET's `[EmailAddress]`, this checks shape only; confirm ownership by sending mail.
+priv fn is_email(s: str) -> bool {
+    let at: Option<u64> = .None
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b <= ' ' || b == 127 { return false }
+        if b == '@' {
+            if at.is_some() { return false }
+            at = .Some(i)
+        }
+    }
+    let .Some(i) = at else { return false }
+    i > 0 && i + 1 < bytes.len()
+}
+
+/// An absolute `http` or `https` URL with a host and no whitespace or control characters.
+priv fn is_http_url(s: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(s)
+    let rest: u64 = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return false }
+    let bytes: [u8] = s
+    if rest >= bytes.len() || bytes[rest] == '/' || bytes[rest] == '?' || bytes[rest] == '#' { return false }
+    for b in bytes {
+        if b <= ' ' || b == 127 { return false }
+    }
+    true
+}

@@ -1,0 +1,373 @@
+# Plasma: web APIs and MCP on one stack
+
+Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 11 to Blood, with a few ideas from Effect's `@effect/platform` HttpApi: request validation, authentication, authorization and response hardening. Routing, parameter binding, typed results, route groups and OpenAPI already come from Blood's `@derive(http.Api)`, so plasma adds what it lacks and doesn't wrap it. The MCP SDK's HTTP transport, `mcp.http`, uses the same authentication, origin check and hosting, so one set of layers protects a REST API and an MCP endpoint.
+
+| Package | What it holds |
+|---|---|
+| `plasma.core` | `Principal`, the authenticated caller. It has no dependencies, so `mcp.Context` carries it too. |
+| `plasma.results` | `NotFound`, `BadRequest`, `Forbidden` and `Conflict` error results. |
+| `plasma.validation` | The `Validate` trait, `Errors` rules and validation problem responses. |
+| `plasma.auth` | `Authenticator` (JWT bearer, API keys), `CurrentUser`, and OAuth protected resource metadata (RFC 9728). |
+| `plasma.jose` | RS256, PS256, ES256 and EdDSA token verification, JWK Sets, and the `JwtKeys` key source. It can't reach the network. |
+| `plasma.jwks` | Key sources that fetch an identity provider's keys, by JWK Set URL or OpenID Connect discovery, with caching. The only authentication package that reaches the network. |
+| `plasma.authz` | Policies, endpoint rules and the `Authorize` middleware. |
+| `plasma.harden` | `Cors`, `SecurityHeaders`, the loopback origin check, forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts. |
+| `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
+| `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
+
+Services are wired with Blood layers and `provide`; there is no dependency injection container.
+
+[`examples/todo_api`](../examples/todo_api) is a complete to-do API with tests.
+
+## From .NET to Blood
+
+| .NET 11 | Blood |
+|---|---|
+| `app.MapGet("/todos/{id}", ...)` | `@http.get(path: "/todos/{id}")` on an operation of a `@derive(http.Api)` service |
+| `MapGroup("/api")` | `@http.api(prefix: "/api")`, or `@http.mount` for a nested API |
+| `TypedResults.Ok(todo)`, `Created(...)` | return `Todo`, or `http.With.created(todo).with_header("Location", ...)` |
+| `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
+| `AddProblemDetails()` | errors are `application/problem+json` by default |
+| `AddValidation()` and DataAnnotations | `impl plasma.validation.Validate`, then `plasma.validation.validate(input)?` in the handler |
+| async validators (`AsyncValidationAttribute`) | add to `plasma.validation.Errors` from the handler, which can use any service |
+| validation localization | provide your own `plasma.validation.Messages` layer |
+| `AddJwtBearer(...)` with a signing key | `plasma.auth.Authenticator.JwtBearer(key, plasma.auth.JwtBearerOptions { issuer, audience })` |
+| `AddJwtBearer(...)` with an `Authority` | `plasma.auth.Authenticator.JwtBearerKeys(options)` with `plasma.jwks.Discover(issuer, plasma.jwks.Options {})` and `plasma.jwks.KeyFetch.Https` |
+| `AddAuthorization(o => o.AddPolicy(...))` | `plasma.authz.Policy.named("admin").require_role(["admin"])` |
+| `[Authorize(Policy = "admin")]` | `@plasma.authz.require(policy: Admin)`, where `Admin` implements `plasma.authz.PolicyType` |
+| `.RequireAuthorization("admin")` from configuration | `plasma.authz.require_operation("operation", "admin")` |
+| `group.RequireAuthorization("admin")` | `plasma.authz.require_group("/api/admin", "admin")` |
+| `.AllowAnonymous()` | `public: true` on the route, `@plasma.authz.anonymous`, or `plasma.authz.allow_anonymous("operation")` |
+| `FallbackPolicy = RequireAuthenticatedUser()` | the default: `plasma.authz.Fallback.Authenticated` |
+| `ClaimsPrincipal user` parameter | `needs { plasma.auth.CurrentUser }`, then `plasma.auth.CurrentUser.get()?` |
+| `UseCors(...)` | `plasma.harden.Cors(http.CorsConfig { ... })` |
+| `UseHsts()` and security headers | `plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy { ... })` |
+| `AddOpenApi()` | `@derive(http.Api, plasma.openapi.Schemas)`, then `plasma.openapi.document(...)` |
+| `MapOpenApi()` | `plasma.openapi.Serve(document, plasma.openapi.ServeOptions {})`, at `/openapi/v1.json` |
+| `dotnet user-jwts create` | `todo_api token SUBJECT --scope ...` in the example |
+| `UseForwardedHeaders(...)` | `plasma.harden.ClientInfo.Forwarded(plasma.harden.ForwardedOptions { trusted_proxies: [...] })` |
+| `AllowedHosts` | `plasma.harden.AllowedHosts(["api.example.com"])` |
+| `UseHttpsRedirection()` | `plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions {})` |
+| `AddRateLimiter(...)`, `.RequireRateLimiting("p")` | `plasma.harden.RateLimit(contract, plasma.harden.RateLimitOptions { ... })`, `plasma.harden.limit("operation", "p")` |
+| `.DisableRateLimiting()` | `plasma.harden.no_limit("operation")` |
+| `.WithRequestTimeout(...)` | `plasma.harden.RequestTimeouts(contract, ...)`, `plasma.harden.timeout("operation", ms)` |
+
+## Defining endpoints
+
+```rust
+@derive(http.Api)
+@http.api(prefix: "/api")
+pub service Todos {
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+
+    @http.get(path: "/todos/{id}")
+    fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered }
+
+    @http.post(path: "/todos", status: 201)
+    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered }
+}
+```
+
+A layer implementing `Todos` holds the handlers. `Todos.contract()` describes every route; [OpenAPI](#openapi) turns it into a full document.
+
+## Validation
+
+Write the rules as field attributes, the way .NET uses DataAnnotations and Effect uses `Schema`:
+
+```rust
+@derive(std.Json, plasma.validation.Validate)
+pub struct NewTodo {
+    @plasma.validation.Validate(required: true, max_length: 100)
+    pub title: str = "",
+    @plasma.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
+    pub tags: Vec<str> = [],
+    @plasma.validation.Validate(url: true)
+    pub link: str = "",
+}
+```
+
+The derive turns the attributes into the type's JSON Schema, `NewTodo.json_schema()`, and implements `Validate` by checking each value against that same schema. Pass `types: [("NewTodo", NewTodo.json_schema())]` to [OpenAPI](#openapi) and the published document states exactly the rules the server enforces.
+
+| Attribute | Applies to | .NET |
+|---|---|---|
+| `required: true` | text (not blank), `Option` (`Some`) | `[Required]` |
+| `min_length`, `max_length` | text, in characters | `[StringLength]`, `[MinLength]`, `[MaxLength]` |
+| `min`, `max` (both) | integers, inclusive | `[Range]` |
+| `min_items`, `max_items` | lists | `[MinLength]`, `[MaxLength]` |
+| `email: true`, `url: true` | text | `[EmailAddress]`, `[Url]` |
+| `one_of: "low\|high"` | text | `[AllowedValues]` |
+| `items_required`, `items_min_length`, `items_max_length` | lists of text, per item | rules on each element |
+
+The derive refuses a rule on the wrong type, such as `max_length` on a number. Each rule records the same violation, and so the same message, as the `Errors` method of the same name. The type must derive `std.Json`, because values are checked in their JSON form. Fields whose type is another struct aren't checked; for those, and for rules across fields, write `impl Validate` by hand.
+
+By hand, a type lists its rules in `validate`. Each helper is named after the DataAnnotations attribute it replaces:
+
+```rust
+impl plasma.validation.Validate for NewTodo {
+    fn validate(value: Self, mut e: plasma.validation.Errors) {
+        e.required("title", value.title)
+        e.length("title", value.title, 1, 100)
+        e.url("link", value.link)
+        e.nested("owner", value.owner)  // records owner.name, owner.email, ...
+        e.each("items", value.items)    // records items[0].sku, ...
+    }
+}
+```
+
+The other helpers are `required_some`, `min_length`, `max_length`, `count`, `range`, `range_u64`, `email`, `one_of`, and `fail` for a rule with its own message. As in .NET, empty text passes the length, email and URL checks; pair them with `required` to refuse it.
+
+The handler's first line is `plasma.validation.validate(input)?`. When a rule fails, the request gets the same answer as .NET's `HttpValidationProblemDetails`:
+
+```json
+{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,
+ "errors":{"title":["The title field is required."],"link":["The link field is not a valid fully-qualified http or https URL."]}}
+```
+
+For a rule that needs a service, such as checking that an email isn't taken, build the `Errors` yourself and call `check`:
+
+```rust
+let e: plasma.validation.Errors = plasma.validation.Errors.new()
+input.validate(mut e)
+if Users.exists(input.email) { e.fail("email", "That email is already registered.") }
+e.check()?
+```
+
+Messages come from the `plasma.validation.Messages` service. Provide `plasma.validation.Messages.English`, or a layer of your own to translate them; `plasma.validation.english_message` gives the English text for rules you don't translate.
+
+## Authentication and authorization
+
+`plasma.authz.Authorize(contract, options)` is `http.Exchange` middleware. For each request that matches a route, it authenticates the caller once and answers `401` or `403` from the request head, before the body is read. Requests that match no route still get their `404` or `405`. It finds each request's requirement by the route id `http` gives the request, and refuses to start when the contract describes routes the server doesn't serve.
+
+Endpoints need a signed-in caller unless they're marked `public: true` or `@plasma.authz.anonymous`, so a new endpoint that nobody remembered to protect fails closed. Policies stack on top. A policy is a type, and attributes name it, so a misspelled policy doesn't compile:
+
+```rust
+/// Writing to-dos needs the `todos:write` scope.
+@derive(Copy)
+pub struct TodosWrite {}
+
+impl plasma.authz.PolicyType for TodosWrite {
+    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
+}
+
+@derive(http.Api, plasma.authz.Authorization)
+@http.api(prefix: "/api")
+pub service Todos {
+    @http.post(path: "/todos", status: 201)
+    @plasma.authz.require(policy: TodosWrite)
+    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered }
+    // ...
+}
+```
+
+`@derive(plasma.authz.Authorization)` emits `Todos.authorization()`, the `plasma.authz.AuthorizationOptions` to pass to `Authorize`. Write `policy:` before the type: a bare `@plasma.authz.require(TodosWrite)` reaches the deriver as an unchecked name, so it refuses it. `@plasma.authz.require` on the service covers each of its own operations, and an operation's own attribute adds a second policy; for more, write one policy type that combines them. An operation can't be both `@plasma.authz.anonymous` and `@plasma.authz.require`, and `public: true` with `@plasma.authz.require` doesn't compile either.
+
+Policies that come from configuration go in the same options as values: push a `Policy` onto `policies`, and a rule such as `plasma.authz.require_operation("create", "todos.write")` or `plasma.authz.require_group("/api/admin", "admin")` onto `rules`. A policy can require roles (any one of them), scopes (all of them) and claims. A rule that names an operation, group or policy that doesn't exist, or two different policies with one name, stops the server from starting with `plasma.authz.ConfigError`, as .NET throws for an unknown policy. A group covers its path and the paths below it on a segment boundary: `/api/admin` covers `/api/admin/users`, not `/api/administrators`.
+
+A caller refused only for missing scopes, with a bearer token, gets `WWW-Authenticate: Bearer error="insufficient_scope", scope="todos:write"` with the endpoint's scopes (RFC 6750), so the client knows what to ask its authorization server for. A refusal for a role or claim is a bare `403`.
+
+### The plan is reviewable
+
+`plasma.authz.Plan.compile(contract, options)?.report()` lists every endpoint with what it requires, and `plasma.authz.assert_plan` checks it in a test, so a change that opens an endpoint or loosens a policy changes the test too:
+
+```rust
+test "the authorization plan" {
+    plasma.authz.assert_plan(Todos.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
+GET     /api/health      anonymous
+GET     /api/todos       authenticated
+POST    /api/todos       todos.write (scopes: todos:write)
+DELETE  /api/todos/{id}  todos.write (scopes: todos:write)
+GET     /api/todos/{id}  authenticated
+")?
+}
+```
+
+Three authentication schemes ship:
+
+- `plasma.auth.Authenticator.JwtBearer(key, options)` checks an HMAC or Ed25519 signature with Blood's `jwt` package and accepts only the key's own algorithm, so `alg: none` and algorithm-confusion tokens fail.
+- `plasma.auth.Authenticator.JwtBearerKeys(options)` checks RS256, PS256, ES256 and EdDSA signatures, the algorithms identity providers such as Entra ID, Auth0, Okta and Keycloak sign with. The token's `kid` picks a key from a `plasma.jose.JwtKeys` source, and each key accepts only its own algorithm.
+- `plasma.auth.Authenticator.ApiKeys(options)` reads `X-API-Key` and compares SHA-256 digests in constant time against every known key. It hashes the keys once, when the layer is provided, and keeps only the digests. A missing or unknown key gets `WWW-Authenticate: ApiKey header="X-API-Key"`.
+
+Both JWT schemes require `exp`, the configured `iss` and `aud`, and a non-empty `sub`, and allow 60 seconds of clock skew. A token without `sub` is refused, since the caller's identity rests on it. Set `token_type: .Some("at+jwt")` to also require that header (RFC 9068, compared without case or an `application/` prefix), so an ID token, which can share the issuer, audience and keys, is refused. Turn it on only when your issuer types its access tokens that way: Entra ID and Google don't, which is why it's off by default. The to-do example turns it on. Roles come from the `roles` claim, scopes from `scope` (space-separated) or `scp`, and other claims are kept on the principal: strings as their text, and numbers, booleans and objects as their JSON text, so `email_verified: true` becomes `("email_verified", "true")`. A refused token gets `WWW-Authenticate: Bearer error="invalid_token"`, and the reason it failed stays on the server.
+
+A subject is only unique within its scheme and issuer. `Principal.issuer` holds the token's `iss`, and `Principal.id()` combines scheme, issuer and subject, such as `["Bearer","https://login.example.com","ada"]`. Key anything a caller owns on `id()`, not `subject`: an API key named `ada` and a token whose `sub` is `ada` are different callers.
+
+### Keys from an identity provider
+
+`plasma.jwks.Discover(issuer, options)` reads the provider's OpenID Connect discovery document, then the JWK Set its `jwks_uri` names. `plasma.jwks.Fetch(url, options)` reads a JWK Set URL directly, and `plasma.jose.JwtKeys.Static(plasma.jose.jwk_set(text)?)` uses keys read at startup. The remote sources cache keys for an hour (`max_age_secs`), fetch again when a token names a `kid` they don't know, and never fetch more often than every five minutes (`min_refetch_secs`), so tokens with made-up `kid`s can't turn requests into fetches. A failed fetch keeps the last keys that worked.
+
+```rust
+let bearer = plasma.auth.JwtBearerOptions { issuer: "https://login.example.com", audience: "api://todo" }
+provide {
+    plasma.jwks.KeyFetch.Https,
+    plasma.jwks.Discover("https://login.example.com", plasma.jwks.Options {}),
+    plasma.auth.Authenticator.JwtBearerKeys(bearer),
+    // ...
+} { http.serve_exchange(port)? }
+```
+
+Package capabilities draw the line between verifying and fetching. `plasma.jose` verifies signatures and declares only `.Fs`, which Blood's `tls` package needs for trust stores, so it provably makes no network calls. Only `plasma.jwks` declares `.Net`. Header parameters that point at keys (`jku`, `x5u`, `jwk`, `x5c`) are ignored, so a token can't choose the key that verifies it.
+
+### The caller as a service
+
+Effect's security middleware declares `provides: CurrentUser`, and handlers read the caller from their context. `plasma.auth.CurrentUser` does the same: handlers declare `needs { plasma.auth.CurrentUser }` and call `plasma.auth.CurrentUser.get()?`, which fails with `401` only on endpoints anonymous callers may reach.
+
+Blood wires a layer's services once, where the layer is provided, so a middleware can't slip a value into handlers that are already wired. Instead `Authorize` puts the caller it authenticated in `plasma.authz.Caller`, a service provided once with `plasma.authz.Caller.Slot`, and the app provides its handler layer per request, next to that caller, the way `@http.mount` does:
+
+```rust
+pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = Todos.Routes.register(mut b, 0)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
+        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+    }
+}
+```
+
+`TodoStore` stays shared because it's provided outside. Each request is authenticated once, by `Authorize`, so a token can't pass the check and then expire before the handler reads it, and introspection or a remote key fetch isn't repeated. `Authorize` doesn't authenticate on endpoints anonymous callers may reach, so there `Caller.find()` is `.None`. A handler that wants an optional caller on a public route can take `@http.request(req)` and call `plasma.auth.user_opt(req)`.
+
+The example keys each to-do on the caller's `id()` to keep each person's to-dos private, answering `404` for anyone else's so ids can't be probed.
+
+## Hardening
+
+- `plasma.harden.Cors(config)` answers preflights and adds CORS headers to every answer, including refusals. It grants nothing until `allow_origins` lists an origin, and it never reflects `*` together with credentials.
+- `plasma.harden.SecurityHeaders(policy)` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` to every answer that doesn't set them, `404`s included. Set `strict_transport_security` when the API is served over HTTPS.
+- `http` already limits request heads to 8 KiB and bodies to 1 MiB, and `@http.post(..., max_body: N)` sets a tighter limit per route.
+
+### Behind a proxy
+
+Blood's `http` doesn't tell middleware the connection's remote address or whether it is TLS, so the program states them with a `plasma.harden.Peer` layer. `Peer.Fixed("127.0.0.1", false)` fits a server that listens on loopback, as `http.ServeOptions` does by default, behind a proxy on the same host. `Peer.Unknown` trusts no forwarded header.
+
+`plasma.harden.ClientInfo` answers who sent a request: `ClientInfo.Direct` without a proxy, or `ClientInfo.Forwarded(options)` behind one. `Forwarded` believes `X-Forwarded-For`, `-Proto` and `-Host` (or RFC 7239 `Forwarded`, when `header: .Forwarded`) only from `trusted_proxies`, steps back through at most `forward_limit` of them, and stops at the first address that isn't trusted, so a client can't pick its own address. It takes the host only with `forward_host`. Handlers can call `plasma.harden.ClientInfo.of(req)` too.
+
+- `plasma.harden.AllowedHosts(hosts)` answers `400` to every request whose host isn't listed, routed or not. `"*.example.com"` covers subdomains, and ports don't count. A request without a host is refused.
+- `plasma.harden.HttpsRedirection(options)` answers plain `http` with a `307` to the same URL over `https`. Behind a TLS-terminating proxy it needs `ClientInfo.Forwarded`, or every request looks like `http`. A proxy that sends only `X-Forwarded-Proto` is enough. `enabled: false` turns it off without changing the stack; `todo_api serve --https-redirect` turns it on.
+
+### Rate limits and timeouts
+
+Rules name endpoints the way authorization rules do, by operation or by route group, and a name the API doesn't have stops the server from starting.
+
+```rust
+plasma.harden.RateLimitOptions {
+    policies: [
+        plasma.harden.RateLimitPolicy { name: "per-client", permits: 100, window_ms: 60_000 },
+        plasma.harden.RateLimitPolicy { name: "writes", permits: 10, window_ms: 60_000, partition: .Principal },
+    ],
+    rules: [plasma.harden.limit("create", "writes"), plasma.harden.no_limit("health")],
+    global: "per-client",
+}
+```
+
+- `plasma.harden.RateLimitStore.Memory(options)` keeps the counters. It is shareable: provide it once around `plasma.host.serve_parallel`, so every thread counts against the same limits rather than each thread allowing the full limit.
+- `plasma.harden.RateLimit(contract, options)` counts each request against the global policy, routed or not, and its endpoint's policies, on Blood's `ratelimit` token buckets. A policy allows `permits` at once and one more every `window_ms / permits`. It counts by client address (IPv6 by `/64`) or by authenticated caller. When a policy has nothing left it answers `429` with `Retry-After` set to the whole seconds until it admits the request again. `http.CorsConfig` can't expose response headers yet, so browser scripts see the `429` but not its `Retry-After`.
+- `plasma.harden.RequestTimeouts(contract, plasma.harden.TimeoutOptions { rules: [plasma.harden.timeout("export", 5_000)] })` answers `504` when the time from the request head arriving to the handler returning passes its endpoint's timeout. Handlers can't be cancelled, so a slow handler finishes its work and only its reply is dropped. Streamed answers are left alone once they start.
+
+## Putting it together
+
+Layers wrap from left to right, so the last one in the list sees each request first:
+
+```rust
+provide {
+    TodoStore.Memory, plasma.validation.Messages.English,
+    plasma.auth.Authenticator.JwtBearer(move key, bearer), plasma.authz.Caller.Slot,
+    TodosApp, http.Exchange.FromApp,
+    plasma.authz.Authorize(contract, rules),
+    plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
+    plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy),
+    plasma.harden.RequestTimeouts(contract, timeouts),
+    plasma.harden.RateLimitStore.Memory(limits), plasma.harden.RateLimit(contract, limits),
+    plasma.harden.Cors(origins),
+    plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions {}),
+    plasma.harden.AllowedHosts(hosts),
+    plasma.harden.SecurityHeaders(headers),
+    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
+} {
+    http.serve_exchange(8080)?
+}
+```
+
+`Serve` sits outside `Authorize`, so the document is public, as .NET's is; move it inside to require a signed-in caller. `AllowedHosts` sees each request first, so only allowed hosts are redirected to, and `RateLimit` sits inside `Cors`, so browsers can read a `429`. In tests, use the same list without the last four layers and call `http.TestServer.new()?.call(...)`; [`examples/todo_api/api_tests.blood`](../examples/todo_api/api_tests.blood) shows each case.
+
+## OpenAPI
+
+Blood's `http.ApiContract.openapi()` lists paths, methods and success statuses. `plasma.openapi` fills in the rest, from what the app already declares:
+
+```rust
+@derive(http.Api, plasma.openapi.Schemas)
+@http.api(prefix: "/api", summary: "To-dos")
+pub service Todos { ... }
+
+let document = plasma.openapi.document(Todos.contract(), [Todos.schemas()], plasma.openapi.Options {
+    info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
+    security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
+    authorization: .Some(authorization()),
+})?
+```
+
+- `@derive(plasma.openapi.Schemas)` works out at compile time the JSON Schema of every type an operation takes or returns, as `std.Json` encodes it: unit enum variants as strings, other variants as `{"Variant": {...}}`, `Option` as nullable, and a field with a default as not required. It also keeps each operation's doc comment.
+- Parameters get their location and schema, and a body gets a `requestBody`. An operation that takes a body also lists `400` with `HttpValidationProblemDetails`.
+- A typed result becomes the success response: JSON for a type, `text/plain` for `str`, no content for `()`. Each `plasma.results` error in the `fails` row adds its status as an RFC 9457 problem; `Options.errors` gives statuses for your own error types.
+- The authorization rules decide each operation's `security`: `[]` for public routes, every scheme for protected ones, with the scopes their policies require, plus `401`, and `403` when a policy checks scopes, roles or claims. A rule that names a missing operation or policy fails with `DocumentError`, as `Authorize` refuses to start.
+
+- `Options.types` replaces a derived schema with a richer one, such as `NewTodo.json_schema()` from `@derive(plasma.validation.Validate)`, so the document shows the validation rules.
+
+The document passes Redocly's OpenAPI 3.1 validation. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
+
+## One server for an API and MCP
+
+Blood's `http` serves one `http.Exchange`. `plasma.host` puts an `http.App` next to the exchange below it, so a derived API and `mcp.http.Endpoint` answer on one port. The app keeps route ids from 0, and the endpoint registers from `mcp.http.Options.first_route_id` up; `plasma.host.WithApp` refuses to start if the app's routes reach that range. Middleware above `WithApp` sees every request. `mcp.http.contract(options)` describes the MCP routes, so adding them to the API's contract lets `Authorize` and OpenAPI cover them:
+
+```rust
+provide {
+    TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer),
+    plasma.authz.Caller.Slot,
+    TodoTools,  // an mcp.Handler that needs TodoStore, the same layer the API uses
+    http.SseHub.Memory(http.SseHubConfig {}),
+    mcp.http.Fanout.None, mcp.http.Listeners.Local, mcp.http.Hooks.None,
+    mcp.http.Endpoint(mcp.http.Options { first_route_id: 1000 }),
+    TodosApp,
+    plasma.host.WithApp(1000),
+    plasma.authz.Authorize(contract, rules), plasma.harden.Cors(origins), plasma.harden.SecurityHeaders(headers),
+} {
+    plasma.host.serve(8080)?
+}
+```
+
+[`examples/shared_server`](../examples/shared_server) runs this: an MCP tool counts the to-dos the REST API creates, and one OpenAPI document at `/openapi/v1.json` describes both. The MCP routes are public in the merged contract, so `Authorize` lets them through. To protect the endpoint too, set `mcp.http.Options.auth` to a `plasma.auth.ProtectedResource`: the endpoint then authenticates with the same `Authenticator` layer the API uses, answers with the bearer challenges the MCP authorization spec requires, and gives tools the caller through `ctx.user()`. See [HTTP and authorization](http.md#authorization).
+
+## Every core
+
+`plasma.host.serve` runs on one thread. `plasma.host.serve_parallel(port, threads)` opens one `SO_REUSEPORT` listener per thread and calls your closure with each one. Services every thread must share, such as the store and the `Authenticator`, are `shareable` and are provided once around the call. The request pipeline is built per thread, in a named function that ends in `plasma.host.serve_on(listener)`. Blood refuses the closure when it provides non-shareable layers itself, so the stack has to live in a named function:
+
+```rust
+provide { std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer) } {
+    plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers) }?
+}
+
+fn serve_shard(listener: std.os.Fd, ...) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp, plasma.authz.Authorize(contract, rules), ..., http.SseHub.None, http.Ticker.None } {
+        plasma.host.serve_on(listener)?
+    }
+}
+```
+
+Both examples serve this way, with one thread per CPU the process may use, so `taskset` sets their size. A layer whose state lives in the layer itself, rather than in a shareable service, gets one copy per thread. That is what `plasma.authz.Caller.Slot` needs: it holds the caller of the request its thread is handling, so each thread provides its own. With the MCP endpoint on the same server, provide `mcp.http.Fanout.Memory` around the call. Each thread then provides `mcp.http.Relay` as its `http.Ticker` and serves with `tick_ms: .Some(mcp.http.RELAY_MS)`, so change notifications reach listen streams on every thread, as `examples/shared_server` does. On a 4-core orb, with `oha` on the same cores, the to-do API answers about 138k authenticated `GET`s a second on every core and 43k pinned to one.
+
+## Benchmarks
+
+TechEmpower's Framework Benchmarks were archived in March 2026. The suites in use now are [HttpArena](https://http-arena.com), [the-benchmarker/web-frameworks](https://github.com/the-benchmarker/web-frameworks) and [Sharkbench](https://sharkbench.dev). [`examples/bench_server`](../examples/bench_server) implements two of them with `@derive(http.Api)`, and its tests apply each suite's correctness rules:
+
+- HttpArena's HTTP/1.1 `baseline` (`/baseline11`, including chunked bodies) and `json` (`/json?k=`, any document, every array reordered) profiles.
+- the-benchmarker's v2 contract: `/`, `/user/{id}`, `POST /user`, `/serialization` and `/deserialization`. Its `/upload` route needs multipart parsing, which Blood's `http` doesn't have yet.
+
+Sharkbench needs its own data-source service and isn't included. `bench-server PORT` listens on loopback with one thread per CPU it may use, so `taskset` decides its size; `bench/run.sh` runs it next to the ASP.NET versions.
+
+## Borrowed from Effect
+
+Blood's services are the same idea as Effect's layers, so three Effect patterns carry over directly: the caller as a provided service (`CurrentUser`), predefined error types for common statuses (`NotFound`, `Forbidden` and the rest), and swapping layers in tests instead of mocking. Errors and security shown in the OpenAPI document come from the `fails` rows and the authorization rules, as Effect derives them from its groups. Effect's one schema for decoding, validation and OpenAPI is `@derive(plasma.validation.Validate)`: one set of field rules checks requests and describes them.
+
+## Not yet ported
+
+Output caching, antiforgery, multiple authentication schemes on one API, and Server-Sent Events results come next.

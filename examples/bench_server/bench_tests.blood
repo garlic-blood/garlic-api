@@ -1,0 +1,115 @@
+/// Each suite's own correctness rules, checked before any number is worth taking.
+namespace bench_server
+
+priv fn fixture() -> str {
+    let items: str = ""
+    for i in 0..100 {
+        if i > 0 { items.push(",") }
+        items.push("{\"id\":$i,\"name\":\"item$i\"}")
+    }
+    "{\"items\":[$items],\"extra\":true}"
+}
+
+test "HttpArena baseline sums the query, then the body" {
+    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let get = srv.get("/baseline11?a=13&b=42")
+        assert get.status == 200 && get.body_text()? == "55"
+        assert (get.content_type() ?? "").starts_with("text/plain")
+        let post = srv.call(http.TestReq.post("/baseline11?a=13&b=42").header("Content-Type", "text/plain").body_text("20"))
+        assert post.status == 200 && post.body_text()? == "75"
+        assert srv.call(http.TestReq.post("/baseline11?a=1&b=2").body_text("x")).status == 400
+    }
+}
+
+test "HttpArena json reverses and rotates every array, keeping every value" {
+    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        // The example in HttpArena's implementation guide.
+        let body: str = r#"{"version":4,"tags":["a","b","c","d"],"orders":[{"uid":482913077,"lines":[1,2,3]},{"uid":731004512,"lines":[]}]}"#
+        let res = srv.call(http.TestReq.post("/json?k=2").body_json(body))
+        assert res.status == 200 && res.content_type() == .Some("application/json")
+        assert res.body_text()? == r#"{"version":4,"tags":["b","a","d","c"],"orders":[{"uid":731004512,"lines":[]},{"uid":482913077,"lines":[2,1,3]}]}"#
+        // k = 1 on [a, b, c, d] is [a, d, c, b]; k is taken modulo the length; a root array is
+        // reordered too; floats, null, booleans, {} and escapes come back as sent.
+        let odd = srv.call(http.TestReq.post("/json?k=5").body_json(r#"[["a","b","c","d"],1.25,null,true,{},"é",[7]]"#))
+        // Root, n = 7, k = 5: reversed [[7],"é",{},true,null,1.25,A], then the last five move
+        // to the front. A itself, n = 4, k mod 4 = 1: [a,d,c,b].
+        assert odd.body_text()? == r#"[{},true,null,1.25,["a","d","c","b"],[7],"é"]"#
+        assert srv.call(http.TestReq.post("/json?k=1").body_json("{\"a\":")).status == 400
+    }
+}
+
+test "json reordering matches the guide's arithmetic" {
+    let doc: std.json.Value = std.json.Value.parse(r#"[1,2,3,4,5]"#)?
+    // Reversed: 5 4 3 2 1; rotated right by 2: 2 1 5 4 3.
+    assert reorder(doc, 2).encode() == "[2,1,5,4,3]"
+    assert reorder(doc, 7).encode() == "[2,1,5,4,3]"
+    assert reorder(doc, 0).encode() == "[5,4,3,2,1]"
+    assert reorder(std.json.Value.parse("[9]")?, 3).encode() == "[9]"
+    assert reorder(std.json.Value.parse(r#"{"x":[1,[2,3]]}"#)?, 0).encode() == r#"{"x":[[3,2],1]}"#
+}
+
+test "the-benchmarker v2 routes answer as the contract says" {
+    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let root = srv.get("/")
+        assert root.status == 200 && root.body_text()? == ""
+        let created = srv.call(http.TestReq.post("/user"))
+        assert created.status == 200 && created.body_text()? == ""
+
+        assert srv.get("/user/00000042").body_text()? == r#"{"id":"00000042"}"#
+        assert srv.get("/user/00000000").status == 200
+        assert srv.get("/user/%30%30%30%30%30%30%34%32").body_text()? == r#"{"id":"00000042"}"#
+        for bad in ["/user/0000042", "/user/000000042", "/user/0000004a", "/user/%2B0000042"] {
+            let s: u16 = srv.get(bad).status
+            assert s == 400 || s == 404
+        }
+
+        let ser = srv.get("/serialization?seed=abcdefgh")
+        assert ser.status == 200 && ser.content_type() == .Some("application/json")
+        let one: str = r#"{"seed":"abcdefgh"}"#
+        let want: str = "["
+        for i in 0..100 {
+            if i > 0 { want.push(",") }
+            want.push(one)
+        }
+        want.push("]")
+        assert ser.body_text()? == want
+        for bad in ["/serialization", "/serialization?seed=abcdefg", "/serialization?seed=ABCDEFGH", "/serialization?seed=abcdefgh&x=1", "/serialization?seed=abcdefgh&seed=zzzzzzzz", "/serialization?seed=abcdefgh&%73eed=zzzzzzzz", "/serialization?seed[]=abcdefgh"] {
+            assert srv.get(bad).status == 400
+        }
+    }
+}
+
+test "deserialization checks the media type first, then every item" {
+    provide { BenchLive, Bench.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        for ct in ["application/json", "application/json; charset=utf-8", "application/problem+json", "text/x-json", "application/jsonrequest", "APPLICATION/JSON"] {
+            let res = srv.call(http.TestReq.post("/deserialization").header("Content-Type", ct).body_text(fixture()))
+            assert res.status == 200 && res.body_text()? == r#"{"count":100,"checksum":4950}"#
+        }
+        // Unsupported or missing media types are 415, even with a malformed body.
+        assert srv.call(http.TestReq.post("/deserialization").header("Content-Type", "text/plain").body_text("{")).status == 415
+        assert srv.call(http.TestReq.post("/deserialization").body_text(fixture())).status == 415
+        assert srv.call(http.TestReq.post("/deserialization").header("Content-Type", "application/json+xml").body_text(fixture())).status == 415
+
+        let ok: str = fixture()
+        let cases: Vec<str> = [
+            ok.replace("\"id\":5,", "\"id\":5.0,"),
+        ]
+        assert srv.call(http.TestReq.post("/deserialization").body_json(cases[0])).body_text()? == r#"{"count":100,"checksum":4950}"#
+        for bad in [
+            ok.replace("\"id\":5,", "\"id\":5.5,"),
+            ok.replace("\"id\":5,", "\"id\":\"5\","),
+            ok.replace("\"id\":5,", "\"id\":null,"),
+            ok.replace("\"id\":5,", "\"id\":-1,"),
+            ok.replace("\"id\":5,", "\"id\":1000001,"),
+            ok.replace("{\"id\":99,\"name\":\"item99\"}", "").replace(",]", "]"),
+            "[]", "", "null", "{\"items\":{}}",
+        ] {
+            assert srv.call(http.TestReq.post("/deserialization").body_json(bad)).status == 400
+        }
+        assert srv.call(http.TestReq.post("/deserialization?x=1").body_json(ok)).status == 400
+    }
+}

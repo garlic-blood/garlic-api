@@ -1,0 +1,387 @@
+namespace todo_api
+
+priv const SECRET: str = "test-secret-that-is-at-least-32-bytes-long"
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// A token for `subject` signed with [[SECRET]].
+priv fn token(subject: str, roles: Vec<str>, scopes: Vec<str>) -> str needs { std.sys.Clock } fails { jwt.Error } {
+    dev_token(std.bytes.of_str(SECRET), subject, roles, scopes, now_secs())?
+}
+
+/// An access token (`typ: at+jwt`) signed with [[SECRET]] whose payload is exactly `payload`.
+priv fn raw_token(payload: str) -> str fails { jwt.Error } {
+    let key: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(SECRET))?
+    jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str(payload), key)?
+}
+
+priv fn problem_type(res: http.TestRes) -> str {
+    let text: str = res.body_text() ?? ""
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    (try c.str_or("type", "")).ok() ?? ""
+}
+
+test "public endpoints answer anonymous callers, everything else needs a token" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let health = srv.get("/api/health")
+        assert health.status == 200 && health.body_text()? == "ok"
+
+        let anon = srv.get("/api/todos")
+        assert anon.status == 401
+        assert anon.header("WWW-Authenticate") == .Some("Bearer")
+        assert anon.content_type() == .Some("application/problem+json")
+
+        // HEAD follows its GET route's policy.
+        assert srv.call(http.TestReq.head("/api/todos")).status == 401
+
+        // Unknown routes still 404 and wrong methods 405, rather than revealing auth.
+        assert srv.get("/api/nope").status == 404
+        assert srv.call(http.TestReq.put("/api/todos")).status == 405
+
+        let ok = srv.call(http.TestReq.get("/api/todos").bearer(token("ada", [], [])?))
+        assert ok.status == 200 && ok.body_text()? == "[]"
+    }
+}
+
+// Review a change to this text like a change to the policies: it is what Authorize enforces.
+test "the authorization plan" {
+    plasma.authz.assert_plan(Todos.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
+GET     /api/health      anonymous
+GET     /api/todos       authenticated
+POST    /api/todos       todos.write (scopes: todos:write)
+DELETE  /api/todos/{id}  todos.write (scopes: todos:write)
+GET     /api/todos/{id}  authenticated
+")?
+}
+
+test "tokens that are forged, expired, or minted for another API are refused" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let now: i64 = now_secs()
+        let iss: str = std.json.encode(ISSUER)
+        let aud: str = std.json.encode(AUDIENCE)
+        let other_key: str = dev_token(std.bytes.of_str("another-secret-that-is-also-32-bytes!!"), "ada", [], [], now)?
+        let expired: str = raw_token("{\"iss\":$iss,\"aud\":$aud,\"sub\":\"ada\",\"exp\":${now - 120}}")?
+        let other_aud: str = raw_token("{\"iss\":$iss,\"aud\":\"billing-api\",\"sub\":\"ada\",\"exp\":${now + 600}}")?
+        let other_iss: str = raw_token("{\"iss\":\"https://evil.example\",\"aud\":$aud,\"sub\":\"ada\",\"exp\":${now + 600}}")?
+        let no_exp: str = raw_token("{\"iss\":$iss,\"aud\":$aud,\"sub\":\"ada\"}")?
+        // An ID token: right key, issuer and audience, but `typ: JWT`.
+        let key2: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(SECRET))?
+        let id_token: str = jwt.sign_raw_payload(jwt.Header.new(.HS256), std.bytes.of_str("{\"iss\":$iss,\"aud\":$aud,\"sub\":\"ada\",\"exp\":${now + 600}}"), key2)?
+        let unsigned: str = "${std.enc.base64_str(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"), .UrlNoPad)}.${std.enc.base64_str(std.bytes.of_str("{\"iss\":$iss,\"aud\":$aud,\"sub\":\"ada\",\"exp\":${now + 600}}"), .UrlNoPad)}."
+        for bad in [other_key, expired, other_aud, other_iss, no_exp, id_token, unsigned, "not-a-jwt"] {
+            let res = srv.call(http.TestReq.get("/api/todos").bearer(bad))
+            assert res.status == 401
+            assert res.header("WWW-Authenticate") == .Some("Bearer error=\"invalid_token\"")
+            // The reason stays in the server; the client learns nothing about which check failed.
+            assert !(res.body_text()?.contains("Expired") || res.body_text()?.contains("Audience"))
+        }
+
+        // Within the 60 second clock skew, a just-expired token still works.
+        let recent: str = raw_token("{\"iss\":$iss,\"aud\":$aud,\"sub\":\"ada\",\"exp\":${now - 30}}")?
+        assert srv.call(http.TestReq.get("/api/todos").bearer(recent)).status == 200
+    }
+}
+
+test "policies give 403 to callers missing a scope or role" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let reader: str = token("ada", [], ["todos:read"])?
+        let writer: str = token("ada", [], ["todos:read", "todos:write"])?
+        let admin: str = token("root", ["admin"], [])?
+        let body: str = "{\"title\":\"Buy milk\"}"
+
+        let denied = srv.call(http.TestReq.post("/api/todos").bearer(reader).body_json(body))
+        assert denied.status == 403 && denied.content_type() == .Some("application/problem+json")
+        // RFC 6750: the client learns which scope to ask its authorization server for.
+        assert denied.header("WWW-Authenticate") == .Some(r#"Bearer error="insufficient_scope", scope="todos:write""#)
+        assert srv.call(http.TestReq.post("/api/todos").bearer(writer).body_json(body)).status == 201
+
+        // The statistics need the admin role, whatever the scopes, and new scopes wouldn't help.
+        let not_admin = srv.call(http.TestReq.get("/api/admin/stats").bearer(writer))
+        assert not_admin.status == 403 && !not_admin.has_header("WWW-Authenticate")
+        let stats = srv.call(http.TestReq.get("/api/admin/stats").bearer(admin))
+        assert stats.status == 200 && stats.json<Stats>()? == Stats { todos: 1 }
+    }
+}
+
+test "invalid bodies get a 400 validation problem listing every field" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let writer: str = token("ada", [], ["todos:write"])?
+        let bad = srv.call(http.TestReq.post("/api/todos").bearer(writer)
+            .body_json("{\"title\":\"   \",\"tags\":[\"ok\",\"\",\"this-tag-is-far-too-long\"],\"link\":\"javascript:alert(1)\"}"))
+        assert bad.status == 400
+        assert bad.content_type() == .Some("application/problem+json")
+        assert problem_type(bad) == plasma.validation.VALIDATION_PROBLEM_TYPE
+        let text: str = bad.body_text()?
+        assert text.contains("\"errors\":{\"title\":[\"The title field is required.\"],\"tags[1]\":[\"The tags[1] field is required.\"],\"tags[2]\":[\"The field tags[2] must be a string with a minimum length of 1 and a maximum length of 20.\"],\"link\":[\"The link field is not a valid fully-qualified http or https URL.\"]}")
+
+        // Malformed JSON is a 422 from the binder, before validation runs.
+        assert srv.call(http.TestReq.post("/api/todos").bearer(writer).body_json("{\"title\":")).status == 422
+
+        // Nothing was stored.
+        assert srv.call(http.TestReq.get("/api/todos").bearer(writer)).body_text()? == "[]"
+    }
+}
+
+test "typed results: 201 with Location, then 200, 404 and 204" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ada: str = token("ada", [], ["todos:write"])?
+        let bob: str = token("bob", [], ["todos:write"])?
+
+        let created = srv.call(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\" Buy milk \",\"tags\":[\"home\"]}"))
+        assert created.status == 201
+        assert created.header("Location") == .Some("/api/todos/1")
+        let todo: Todo = created.json<Todo>()?
+        assert todo == Todo { id: 1, title: "Buy milk", tags: ["home"], owner: r#"["Bearer","https://login.example.com","ada"]"# }
+
+        assert srv.call(http.TestReq.get("/api/todos/1").bearer(ada)).json<Todo>()? == todo
+        let missing = srv.call(http.TestReq.get("/api/todos/9").bearer(ada))
+        assert missing.status == 404 && missing.content_type() == .Some("application/problem+json")
+
+        // Someone else's to-do looks exactly like a missing one, and can't be deleted.
+        let foreign = srv.call(http.TestReq.get("/api/todos/1").bearer(bob))
+        assert foreign.status == 404 && foreign.body_text()? == missing.body_text()?
+        assert srv.call(http.TestReq.delete("/api/todos/1").bearer(bob)).status == 404
+        assert srv.call(http.TestReq.get("/api/todos").bearer(bob)).body_text()? == "[]"
+
+        assert srv.call(http.TestReq.delete("/api/todos/1").bearer(ada)).status == 204
+        assert srv.call(http.TestReq.get("/api/todos/1").bearer(ada)).status == 404
+    }
+}
+
+test "tokens without a subject are refused rather than sharing one owner" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let iss: str = std.json.encode(ISSUER)
+        let aud: str = std.json.encode(AUDIENCE)
+        for payload in [
+            "{\"iss\":$iss,\"aud\":$aud,\"exp\":600,\"scope\":\"todos:write\",\"client_id\":\"one\"}",
+            "{\"iss\":$iss,\"aud\":$aud,\"sub\":\"\",\"exp\":600,\"scope\":\"todos:write\",\"client_id\":\"two\"}",
+        ] {
+            let t: str = raw_token(payload)?
+            assert srv.call(http.TestReq.post("/api/todos").bearer(t).body_json("{\"title\":\"x\"}")).status == 401
+            assert srv.call(http.TestReq.get("/api/todos").bearer(t)).status == 401
+        }
+    }
+}
+
+test "an API key and a token with the same subject don't share to-dos" {
+    let jwt_key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let api_keys: plasma.auth.ApiKeyOptions = plasma.auth.ApiKeyOptions {
+        keys: [plasma.auth.ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "", scopes: ["todos:write"] } }],
+    }
+    // One store, reached by a token-authenticated app and a key-authenticated one.
+    provide { std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.authz.Caller.Slot } {
+        provide {
+            plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()),
+            TodosApp, http.Exchange.FromApp,
+            plasma.authz.Authorize(Todos.contract(), authorization()),
+        } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let ada: str = token("ada", [], ["todos:write"])?
+            assert srv.call(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"Token's\"}")).status == 201
+        }
+        provide {
+            plasma.auth.Authenticator.ApiKeys(api_keys),
+            TodosApp, http.Exchange.FromApp,
+            plasma.authz.Authorize(Todos.contract(), authorization()),
+        } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let mine = srv.call(http.TestReq.get("/api/todos").header("X-API-Key", "k-ada-0123456789"))
+            assert mine.status == 200 && mine.body_text()? == "[]"
+            assert srv.call(http.TestReq.get("/api/todos/1").header("X-API-Key", "k-ada-0123456789")).status == 404
+            assert srv.call(http.TestReq.post("/api/todos").header("X-API-Key", "k-ada-0123456789").body_json("{\"title\":\"Key's\"}")).json<Todo>()?.owner == r#"["ApiKey","","ada"]"#
+        }
+    }
+}
+
+test "every answer carries security headers, and CORS covers refusals" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        for res in [srv.get("/api/health"), srv.get("/api/todos"), srv.get("/api/nope")] {
+            assert res.header("X-Content-Type-Options") == .Some("nosniff")
+            assert res.header("X-Frame-Options") == .Some("DENY")
+            assert res.header("Content-Security-Policy") == .Some("default-src 'none'; frame-ancestors 'none'")
+            assert res.header("Referrer-Policy") == .Some("no-referrer")
+            assert res.header("Cache-Control") == .Some("no-store")
+            assert res.header("Strict-Transport-Security").is_none()
+        }
+
+        // A preflight from an allowed origin is answered without credentials.
+        let pre = srv.call(http.TestReq.options("/api/todos")
+            .header("Origin", "http://localhost:5173")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "authorization, content-type"))
+        assert pre.status == 204
+        assert pre.header("Access-Control-Allow-Origin") == .Some("http://localhost:5173")
+        assert pre.header("Access-Control-Allow-Headers") == .Some("Authorization, Content-Type")
+        assert pre.header("Access-Control-Max-Age") == .Some("600")
+
+        // A 401 to an allowed origin carries CORS headers so the page can read it.
+        let refused = srv.call(http.TestReq.get("/api/todos").header("Origin", "http://localhost:5173"))
+        assert refused.status == 401
+        assert refused.header("Access-Control-Allow-Origin") == .Some("http://localhost:5173")
+
+        // Other origins get nothing.
+        let evil = srv.call(http.TestReq.get("/api/health").header("Origin", "https://evil.example"))
+        assert evil.status == 200 && evil.header("Access-Control-Allow-Origin").is_none()
+    }
+}
+
+test "the OpenAPI document is public and shows what each route requires" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.openapi.Serve(openapi()?, plasma.openapi.ServeOptions {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res = srv.get("/openapi/v1.json")
+        assert res.status == 200
+        let doc: std.json.Value = std.json.Value.parse(res.body_text()?)?
+        let paths: std.json.Value = doc.get("paths")?
+        for path in ["/api/health", "/api/todos", "/api/todos/{id}", "/api/admin/stats"] {
+            assert (try paths.get(path)).is_ok()
+        }
+        // The same rules Authorize enforces: writing needs the scope, and the 404 from the
+        // `fails` row is listed.
+        assert paths.get("/api/todos")?.get("post")?.get("security")?.encode() == r##"[{"bearer":["todos:write"]}]"##
+        assert (try paths.get("/api/todos/{id}")?.get("get")?.get("responses")?.get("404")).is_ok()
+        // The derived validation rules are in the body's schema.
+        assert doc.get("components")?.get("schemas")?.get("NewTodo")?.get("properties")?.get("title")?.encode() == r##"{"type":"string","minLength":1,"maxLength":100}"##
+        assert srv.get("/api/todos").status == 401
+    }
+}
+
+/// A request as the proxy on the same host forwards it for `client`.
+priv fn proxied(move req: http.TestReq, client: str) -> http.TestReq {
+    req.host("localhost:8080").header("X-Forwarded-For", client)
+}
+
+test "the served stack: hosts, per-client and per-caller rate limits behind the local proxy" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.harden.RequestTimeouts(Todos.contract(), timeouts()),
+        plasma.harden.RateLimit(Todos.contract(), rate_limits()),
+        plasma.harden.Cors(cors()),
+        plasma.harden.AllowedHosts(allowed_hosts()),
+        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(proxied(http.TestReq.get("/api/health"), "198.51.100.9")).body_text()? == "ok"
+        // A name that resolves to this server but isn't its own, as in DNS rebinding.
+        assert srv.call(http.TestReq.get("/api/health").host("attacker.example")).status == 400
+
+        // Writes: 20 a minute per caller, however many addresses they use.
+        let ada: str = token("ada", [], ["todos:write"])?
+        for i in 0u64..20 {
+            let client: str = "198.51.100.${i % 2}"
+            let res = srv.call(proxied(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"t$i\"}"), client))
+            assert res.status == 201
+        }
+        let limited = srv.call(proxied(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"late\"}"), "198.51.100.7"))
+        assert limited.status == 429 && limited.header("Retry-After") == .Some("3")
+        // Another caller still writes, and ada still reads.
+        let bo: str = token("bo", [], ["todos:write"])?
+        assert srv.call(proxied(http.TestReq.post("/api/todos").bearer(bo).body_json("{\"title\":\"b\"}"), "198.51.100.0")).status == 201
+        assert srv.call(proxied(http.TestReq.get("/api/todos").bearer(ada), "198.51.100.7")).status == 200
+
+        // Reads: 100 a minute per address. 198.51.100.0 has used 11.
+        for _ in 0u64..89 {
+            assert srv.call(proxied(http.TestReq.get("/api/todos").bearer(bo), "198.51.100.0")).status == 200
+        }
+        let flooded = srv.call(proxied(http.TestReq.get("/api/todos").bearer(bo), "198.51.100.0"))
+        assert flooded.status == 429 && flooded.header("Retry-After") == .Some("1")
+        // Health checks aren't counted.
+        assert srv.call(proxied(http.TestReq.get("/api/health"), "198.51.100.0")).status == 200
+    }
+}
+
+test "with --https-redirect, requests the proxy got over plain http are sent to https" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: true }
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.authz.Caller.Slot,
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.contract(), authorization()),
+        plasma.harden.RequestTimeouts(Todos.contract(), timeouts()),
+        plasma.harden.RateLimit(Todos.contract(), rate_limits()),
+        plasma.harden.Cors(cors()),
+        plasma.harden.HttpsRedirection(redirect),
+        plasma.harden.AllowedHosts(allowed_hosts()),
+        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let plain = srv.call(proxied(http.TestReq.get("/api/todos?done=false"), "198.51.100.9").header("X-Forwarded-Proto", "http"))
+        assert plain.status == 307 && plain.header("Location") == .Some("https://localhost/api/todos?done=false")
+        // Redirected before authentication, so the answer reveals nothing about the route.
+        assert plain.header("WWW-Authenticate").is_none()
+        let tls = srv.call(proxied(http.TestReq.get("/api/health"), "198.51.100.9").header("X-Forwarded-Proto", "https"))
+        assert tls.status == 200 && tls.body_text()? == "ok"
+        // A wrong host is refused before it can be redirected to.
+        assert srv.call(http.TestReq.get("/api/health").host("attacker.example").header("X-Forwarded-Proto", "http")).status == 400
+        // A proxy that sends only X-Forwarded-Proto isn't redirected in a loop.
+        assert srv.call(http.TestReq.get("/api/health").host("localhost").header("X-Forwarded-Proto", "https")).status == 200
+    }
+}

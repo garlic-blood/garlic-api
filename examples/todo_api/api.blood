@@ -1,0 +1,233 @@
+/// A to-do API written the way .NET 11 minimal APIs are: typed routes and results from
+/// `@derive(http.Api)`, request validation, JWT bearer authentication, policies on endpoints and
+/// route groups, CORS and security headers.
+///
+/// Callers only see their own to-dos: a to-do that belongs to someone else answers `404`, the
+/// same as one that doesn't exist, so ids can't be probed.
+namespace todo_api
+
+@derive(std.Json, Eq, Show)
+pub struct Todo {
+    pub id: u64,
+    pub title: str,
+    pub tags: Vec<str> = [],
+    /// Who created it, as `plasma.core.Principal.id`: scheme, issuer and subject, so callers
+    /// from different schemes or issuers with the same subject never share to-dos.
+    pub owner: str,
+}
+
+/// A to-do to create.
+// The rules below check every request and appear in the OpenAPI document.
+@derive(std.Json, plasma.validation.Validate)
+pub struct NewTodo {
+    @plasma.validation.Validate(required: true, max_length: 100)
+    pub title: str = "",
+    @plasma.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
+    pub tags: Vec<str> = [],
+    @plasma.validation.Validate(url: true)
+    pub link: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    pub todos: u64,
+}
+
+/// Writing to-dos needs the `todos:write` scope.
+@derive(Copy)
+pub struct TodosWrite {}
+
+impl plasma.authz.PolicyType for TodosWrite {
+    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
+}
+
+/// Administration needs the `admin` role.
+@derive(Copy)
+pub struct Admin {}
+
+impl plasma.authz.PolicyType for Admin {
+    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("admin").require_role(["admin"]) }
+}
+
+/// The API. `public: true` is `.AllowAnonymous()`; every other endpoint needs a signed-in
+/// caller, and `@plasma.authz.require` adds a policy on top. Typed results are the return type
+/// and the `fails` row: `get` is .NET's `Results<Ok<Todo>, NotFound>`.
+// `plasma.openapi.Schemas` adds the JSON Schemas and these doc comments to `openapi()`, and
+// `plasma.authz.Authorization` turns the attributes into `Todos.authorization()`.
+@derive(http.Api, plasma.openapi.Schemas, plasma.authz.Authorization)
+@http.api(prefix: "/api", summary: "To-dos")
+pub service Todos {
+    /// Answers `ok` while the server is up.
+    @http.get(path: "/health", public: true)
+    fn health() -> str
+
+    /// The caller's to-dos.
+    @http.get(path: "/todos")
+    fn list() -> Vec<Todo> fails { http.Answered }
+
+    /// One of the caller's to-dos.
+    @http.get(path: "/todos/{id}")
+    fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered }
+
+    /// Adds a to-do for the caller.
+    @http.post(path: "/todos", status: 201)
+    @plasma.authz.require(policy: TodosWrite)
+    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered }
+
+    /// Deletes one of the caller's to-dos.
+    @http.delete(path: "/todos/{id}")
+    @plasma.authz.require(policy: TodosWrite)
+    fn remove(id: u64) -> () fails { plasma.results.NotFound, http.Answered }
+
+    /// How many to-dos there are, across every caller.
+    @http.get(path: "/admin/stats")
+    @plasma.authz.require(policy: Admin)
+    fn stats() -> Stats
+}
+
+/// The OpenAPI 3.1 document: routes, schemas, and the security each route requires under
+/// [[authorization]].
+pub fn openapi() -> str fails { plasma.openapi.DocumentError } {
+    plasma.openapi.document(Todos.contract(), [Todos.schemas()], plasma.openapi.Options {
+        info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
+        security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
+        authorization: .Some(authorization()),
+        types: [("NewTodo", NewTodo.json_schema())],
+    })?
+}
+
+/// The authorization rules, from the attributes on [[Todos]]: writing needs [[TodosWrite]] and
+/// the statistics need [[Admin]]. Reading falls back to "any signed-in caller".
+pub fn authorization() -> plasma.authz.AuthorizationOptions { Todos.authorization() }
+
+/// The proxies allowed to say who the client is. The server listens on loopback, so only a
+/// proxy on the same host reaches it.
+pub fn forwarding() -> plasma.harden.ForwardedOptions {
+    plasma.harden.ForwardedOptions { trusted_proxies: ["127.0.0.1", "::1"] }
+}
+
+/// The hosts the API answers for. Refusing others also stops DNS rebinding from a browser.
+pub fn allowed_hosts() -> Vec<str> { ["localhost", "127.0.0.1", "[::1]"] }
+
+/// Each client may make 100 requests a minute. Creating and deleting to-dos costs a caller
+/// one of 20 a minute on top, wherever they connect from. Health checks are free.
+pub fn rate_limits() -> plasma.harden.RateLimitOptions {
+    plasma.harden.RateLimitOptions {
+        policies: [
+            plasma.harden.RateLimitPolicy { name: "per-client", permits: 100, window_ms: 60_000 },
+            plasma.harden.RateLimitPolicy { name: "writes", permits: 20, window_ms: 60_000, partition: .Principal },
+        ],
+        rules: [plasma.harden.limit("create", "writes"), plasma.harden.limit("remove", "writes"), plasma.harden.no_limit("health")],
+        global: "per-client",
+    }
+}
+
+/// Every request has 10 seconds, and a health check 1.
+pub fn timeouts() -> plasma.harden.TimeoutOptions {
+    plasma.harden.TimeoutOptions { default_ms: 10_000, rules: [plasma.harden.timeout("health", 1_000)] }
+}
+
+/// Where to-dos live.
+pub shareable service TodoStore {
+    fn add(owner: str, title: str, tags: Vec<str>) -> Todo
+    fn list(owner: str) -> Vec<Todo>
+    fn find(id: u64) -> Option<Todo>
+    fn remove(id: u64) -> bool
+    fn count() -> u64
+}
+
+/// To-dos in memory, gone when the process stops.
+pub layer TodoStore.Memory: TodoStore {
+    let todos: std.sync.Mutex<Vec<Todo>> = std.sync.Mutex.new([])
+
+    fn add(owner: str, title: str, tags: Vec<str>) -> Todo {
+        std.sync.Mutex.with<Vec<Todo>, Todo>(todos, |mut all: Vec<Todo>| -> Todo {
+            let id: u64 = 1
+            for t in all {
+                if t.id >= id { id = t.id + 1 }
+            }
+            let todo: Todo = Todo { id, title: title.clone(), tags: tags.clone(), owner: owner.clone() }
+            all.push(todo.clone())
+            todo
+        })
+    }
+
+    fn list(owner: str) -> Vec<Todo> {
+        std.sync.Mutex.with<Vec<Todo>, Vec<Todo>>(todos, |mut all: Vec<Todo>| -> Vec<Todo> {
+            let out: Vec<Todo> = []
+            for t in all {
+                if t.owner == owner { out.push(t.clone()) }
+            }
+            out
+        })
+    }
+
+    fn find(id: u64) -> Option<Todo> {
+        std.sync.Mutex.with<Vec<Todo>, Option<Todo>>(todos, |mut all: Vec<Todo>| -> Option<Todo> {
+            for t in all {
+                if t.id == id { return .Some(t.clone()) }
+            }
+            .None
+        })
+    }
+
+    fn remove(id: u64) -> bool {
+        std.sync.Mutex.with<Vec<Todo>, bool>(todos, |mut all: Vec<Todo>| -> bool {
+            let before: u64 = all.len()
+            all.retain(|t: Todo| -> bool { t.id != id })
+            all.len() != before
+        })
+    }
+
+    fn count() -> u64 {
+        std.sync.Mutex.with<Vec<Todo>, u64>(todos, |mut all: Vec<Todo>| -> u64 { all.len() })
+    }
+}
+
+/// The handlers. `plasma.auth.CurrentUser` is the caller of the request being handled.
+pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.validation.Messages } {
+    fn health() -> str { "ok" }
+
+    fn list() -> Vec<Todo> fails { http.Answered } {
+        TodoStore.list(plasma.auth.CurrentUser.get()?.id())
+    }
+
+    fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered } {
+        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
+        match TodoStore.find(id) {
+            .Some(t) if t.owner == me.id() => t,
+            _ => fail plasma.results.NotFound {},
+        }
+    }
+
+    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered } {
+        plasma.validation.validate(input)?
+        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
+        let todo: Todo = TodoStore.add(me.id(), input.title.trim(), input.tags)
+        http.With.created(todo.clone()).with_header("Location", "/api/todos/${todo.id}")
+    }
+
+    fn remove(id: u64) -> () fails { plasma.results.NotFound, http.Answered } {
+        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
+        let .Some(t) = TodoStore.find(id) else { fail plasma.results.NotFound {} }
+        if t.owner != me.id() { fail plasma.results.NotFound {} }
+        let _ = TodoStore.remove(id)
+    }
+
+    fn stats() -> Stats { Stats { todos: TodoStore.count() } }
+}
+
+/// Serves [[Todos]] with the caller in scope: each request gets its own [[TodosLive]] with
+/// `plasma.auth.CurrentUser` set to the caller `plasma.authz.Authorize` already authenticated,
+/// the way Effect's security middleware `provides: CurrentUser`. The store outlives requests
+/// because it's provided outside.
+pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let _ = Todos.Routes.register(mut b, 0)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
+        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+    }
+}

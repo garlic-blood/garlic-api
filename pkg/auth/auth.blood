@@ -1,0 +1,293 @@
+/// Authentication in the style of ASP.NET Core: an [[Authenticator]] turns a request's
+/// credentials into a `plasma.core.Principal` (.NET's `ClaimsPrincipal`), and `plasma.authz.Authorize` decides what
+/// that principal may call.
+///
+/// Handlers reach the caller in one of two ways. [[CurrentUser]] is a service the app provides
+/// per request, after Effect's security middleware that `provides: CurrentUser`; or a handler
+/// takes `@http.request(req)` and calls [[user]].
+///
+/// Three schemes ship. [[Authenticator.JwtBearer]] is .NET's `AddJwtBearer` with one signing
+/// key: it verifies HMAC or Ed25519 JWTs with Blood's `jwt` package (pinned algorithm, required
+/// `exp`, `iss`, `aud` and `sub`, a small clock skew). [[Authenticator.JwtBearerKeys]] verifies
+/// RS256, PS256, ES256 and EdDSA tokens from an identity provider's keys (see `keys.blood`).
+/// [[Authenticator.ApiKeys]] is for service-to-service keys compared in constant time. Handlers
+/// that need the caller read it with [[user]].
+namespace plasma.auth
+
+/// What a scheme made of a request's credentials.
+@derive(Eq, Show)
+pub enum AuthResult {
+    /// The request carried no credentials for this scheme.
+    NoResult,
+    Success(plasma.core.Principal),
+    /// The request carried credentials that didn't verify. The reason is for logs only; it is
+    /// never sent to the client.
+    Failure(str),
+}
+
+/// Authenticates requests. The default authenticates nobody, so every protected endpoint
+/// answers `401` until an app provides a scheme.
+pub shareable service Authenticator default Authenticator.None {
+    fn authenticate(req: http.Request) -> AuthResult
+    /// The `WWW-Authenticate` value for a `401`, or `""` for none. `failed` is true when the
+    /// request presented credentials that didn't verify.
+    fn challenge(failed: bool) -> str
+}
+
+/// Authenticates nobody.
+pub layer Authenticator.None: Authenticator {
+    fn authenticate(_req: http.Request) -> AuthResult { .NoResult }
+    fn challenge(_failed: bool) -> str { "" }
+}
+
+/// The caller of `req`, for handlers that take `@http.request(req)`. Fails with `401` when the
+/// request isn't authenticated, which only happens on endpoints `plasma.authz.Authorize` lets anonymous
+/// callers reach.
+pub fn user(req: http.Request) -> plasma.core.Principal needs { Authenticator } fails { http.Answered } {
+    match Authenticator.authenticate(req) {
+        .Success(p) => p,
+        .NoResult => fail http.Answered { answer: plasma.results.unauthorized(Authenticator.challenge(false)) },
+        .Failure(_) => fail http.Answered { answer: plasma.results.unauthorized(Authenticator.challenge(true)) },
+    }
+}
+
+/// The caller of `req`, or `.None` when it isn't authenticated.
+pub fn user_opt(req: http.Request) -> Option<plasma.core.Principal> needs { Authenticator } {
+    if Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None }
+}
+
+/// The caller of the request being handled. An app provides it per request with
+/// [[CurrentUser.Of]], next to its handler layer, so handlers declare `needs { CurrentUser }`
+/// instead of taking the request:
+///
+///     fn handle(mut req: http.Request) -> http.Response {
+///         let caller: Option<plasma.core.Principal> = plasma.auth.user_opt(req)
+///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+///     }
+pub service CurrentUser {
+    /// The caller, or a `401` when the request isn't authenticated (only possible on endpoints
+    /// anonymous callers may reach).
+    fn get() -> plasma.core.Principal fails { http.Answered }
+    /// The caller, or `.None` for an anonymous request.
+    fn find() -> Option<plasma.core.Principal>
+}
+
+/// The current user for one request.
+pub layer CurrentUser.Of(caller: Option<plasma.core.Principal>): CurrentUser {
+    fn get() -> plasma.core.Principal fails { http.Answered } {
+        let .Some(p) = caller else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+        p.clone()
+    }
+    fn find() -> Option<plasma.core.Principal> { caller.clone() }
+}
+
+// ── JWT bearer ──────────────────────────────────────────────────────────────────────────────
+
+/// How [[Authenticator.JwtBearer]] and [[Authenticator.JwtBearerKeys]] validate tokens, after
+/// .NET's `TokenValidationParameters`. Issuer and audience are required: a token minted for
+/// another API must not work here. So is a non-empty `sub`, since the principal's identity rests
+/// on it.
+pub struct JwtBearerOptions {
+    /// The `iss` every token must carry.
+    pub issuer: str,
+    /// The `aud` every token must include: this API's identifier.
+    pub audience: str,
+    /// The `typ` header every token must carry, compared without ASCII case and an
+    /// `application/` prefix, or `.None` (the default) to accept any. Set `.Some("at+jwt")`,
+    /// RFC 9068's access-token type, when the issuer marks its access tokens that way, so an
+    /// ID token, which can share the issuer, audience and keys, is refused. Entra ID and Google
+    /// don't, so the check is off unless an app turns it on.
+    pub token_type: Option<str> = .None,
+    /// Allowed clock skew for `exp` and `nbf`, in seconds. .NET defaults to 300; a minute is
+    /// enough between servers with synchronized clocks.
+    pub clock_skew_secs: u64 = 60,
+    /// The claim holding roles, as a string or an array of strings.
+    pub role_claim: str = "roles",
+    /// The claim holding scopes, as a space-separated string (RFC 9068) or an array (`scp`).
+    pub scope_claim: str = "scope",
+    /// Tokens longer than this are refused before any parsing.
+    pub max_token_bytes: u64 = 8192,
+}
+
+/// Validates `Authorization: Bearer` JWTs signed with `key`. Only `key`'s algorithm is
+/// accepted, so `alg: none` and algorithm-confusion tokens fail. `exp`, `iss`, `aud` and `sub`
+/// are required.
+pub layer Authenticator.JwtBearer(move key: jwt.VerifyingKey, options: JwtBearerOptions): Authenticator needs { std.sys.Clock } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        let token: str = match bearer_token(req, options) {
+            .Ok(t) => t,
+            .Err(r) => return r,
+        }
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let verified: Result<jwt.Token, jwt.Error> = try jwt.verify(token, key, claim_policy(options, now, jwt.AlgorithmSet.only(key.algorithm())))
+        let .Ok(t) = verified else { return .Failure("the token failed validation") }
+        principal_result(t.claims, t.payload_json, options)
+    }
+
+    fn challenge(failed: bool) -> str {
+        if failed { "Bearer error=\"invalid_token\"" } else { "Bearer" }
+    }
+}
+
+/// Validates `Authorization: Bearer` JWTs signed with RS256, PS256, ES256 or EdDSA by a key
+/// from `plasma.jose.JwtKeys`: identity providers such as Entra ID, Auth0, Okta or Keycloak,
+/// whose keys `plasma.jwks.Discover` fetches. The token's `kid` picks the key and each key
+/// pins its algorithm. The claims are checked as [[Authenticator.JwtBearer]] checks them.
+pub layer Authenticator.JwtBearerKeys(options: JwtBearerOptions): Authenticator needs { std.sys.Clock, plasma.jose.JwtKeys } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        let token: str = match bearer_token(req, options) {
+            .Ok(t) => t,
+            .Err(r) => return r,
+        }
+        let peeked: Result<plasma.jose.Header, plasma.jose.Refused> = try plasma.jose.peek_header(token)
+        let .Ok(header) = peeked else { return .Failure("the token's header is unacceptable") }
+        let keys: Vec<plasma.jose.JwtKey> = plasma.jose.JwtKeys.find(header.kid)
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let verified: Result<plasma.jose.Verified, plasma.jose.Refused> = try plasma.jose.verify(token, keys, claim_policy(options, now, jwt.AlgorithmSet.empty()))
+        match verified {
+            .Ok(v) => principal_result(v.claims, v.payload_json, options),
+            .Err(r) => .Failure(r.reason),
+        }
+    }
+
+    fn challenge(failed: bool) -> str {
+        if failed { "Bearer error=\"invalid_token\"" } else { "Bearer" }
+    }
+}
+
+/// The bearer token in `req`, or what to answer without one: `.NoResult` when the request
+/// carries no bearer credentials, and `.Failure` for a malformed or oversized one.
+priv fn bearer_token(req: http.Request, options: JwtBearerOptions) -> Result<str, AuthResult> {
+    let .Some(header) = req.header("Authorization") else { return .Err(.NoResult) }
+    let lower: str = std.text.ascii_lower_str(header.trim())
+    if !(lower == "bearer" || lower.starts_with("bearer ")) { return .Err(.NoResult) }
+    let .Some(token) = req.bearer() else { return .Err(.Failure("malformed bearer token")) }
+    if token.len() > options.max_token_bytes { return .Err(.Failure("token too large")) }
+    .Ok(token)
+}
+
+/// The registered-claim checks for `options` at `now`, allowing `algorithms`.
+priv fn claim_policy(options: JwtBearerOptions, now: i64, algorithms: jwt.AlgorithmSet) -> jwt.Validation {
+    let v: jwt.Validation = jwt.Validation.with_algorithms(algorithms, now)
+    v.leeway = options.clock_skew_secs
+    v.require_exp = true
+    v.require_iss = true
+    v.require_aud = true
+    v.require_sub = true
+    v.issuer = .Some(options.issuer.clone())
+    v.audience = .Some(options.audience.clone())
+    v.required_typ = options.token_type.clone()
+    v
+}
+
+/// The principal a verified token describes, or a failure when it has no subject.
+priv fn principal_result(claims: jwt.Claims, payload: str, options: JwtBearerOptions) -> AuthResult {
+    let subject: str = claims.sub.clone() ?? ""
+    if subject.is_empty() { return .Failure("the token has no subject") }
+    let p: plasma.core.Principal = plasma.core.Principal { subject, scheme: "Bearer", issuer: claims.iss.clone() ?? "" }
+    let read: Result<(), std.json.Bad> = try add_claims(mut p, payload, options)
+    match read {
+        .Ok(()) => .Success(p),
+        .Err(_) => .Failure("the token's claims are unreadable"),
+    }
+}
+
+/// Adds the roles, scopes and other claims in `payload` to `p`.
+priv fn add_claims(mut p: plasma.core.Principal, payload: str, options: JwtBearerOptions) fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(payload))
+    loop {
+        let .Some(f) = root.next_field()? else { break }
+        let name: str = f.key_str()?
+        let values: Vec<str> = claim_values(f.value)?
+        if name == options.role_claim {
+            for v in values { p.roles.push(v.clone()) }
+        } else if name == options.scope_claim || name == "scp" {
+            for v in values {
+                for s in v.split(" ") {
+                    if !s.is_empty() && !p.scopes.contains(s) { p.scopes.push(s.clone()) }
+                }
+            }
+        } else {
+            for v in values { p.claims.push((name.clone(), v.clone())) }
+        }
+    }
+}
+
+/// A claim's values: a string's text, an array's items one by one, and any other value as its
+/// JSON text, such as `true`, `42` or `{"country":"NZ"}`. `null` has no value.
+priv fn claim_values(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.kind()? is .Array {
+        let items: std.json.Cursor = c
+        loop {
+            let .Some(item) = items.next_elem()? else { break }
+            if claim_value(item)? is .Some(v) { out.push(v) }
+        }
+    } else if claim_value(c)? is .Some(v) {
+        out.push(v)
+    }
+    out
+}
+
+priv fn claim_value(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .None,
+        .Str => .Some(c.as_str()?),
+        _ => .Some(std.text.from_utf8_slice(c.raw()?) ?? ""),
+    }
+}
+
+// ── API keys ────────────────────────────────────────────────────────────────────────────────
+
+/// One API key and the principal it stands for.
+pub struct ApiKey {
+    pub key: str,
+    pub principal: plasma.core.Principal,
+}
+
+/// Where [[Authenticator.ApiKeys]] reads keys and which keys it knows.
+pub struct ApiKeyOptions {
+    pub header: str = "X-API-Key",
+    pub keys: Vec<ApiKey> = [],
+}
+
+/// Authenticates a key in `options.header`. The layer keeps each key's SHA-256 digest, taken
+/// once when it's provided, never the key itself. A presented key's digest is compared with
+/// every known digest in constant time, so timing reveals neither the key nor which one matched.
+/// A `401` carries the challenge `ApiKey header="X-API-Key"`, naming the header to send.
+pub layer Authenticator.ApiKeys(options: ApiKeyOptions): Authenticator {
+    let known: Vec<KnownKey> = known_keys(options)
+
+    fn authenticate(req: http.Request) -> AuthResult {
+        let .Some(sent) = req.header(options.header) else { return .NoResult }
+        if sent.is_empty() { return .Failure("empty API key") }
+        let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(sent))
+        let found: Option<u64> = .None
+        for i in 0..known.len() {
+            if std.crypto.ct_eq(digest, known[i].digest) && found.is_none() { found = .Some(i) }
+        }
+        match found {
+            .Some(i) => {
+                let p: plasma.core.Principal = known[i].principal.clone()
+                p.scheme = "ApiKey"
+                .Success(p)
+            },
+            .None => .Failure("unknown API key"),
+        }
+    }
+
+    fn challenge(_failed: bool) -> str { "ApiKey header=\"${options.header}\"" }
+}
+
+priv struct KnownKey {
+    digest: [u8; 32]
+    principal: plasma.core.Principal
+}
+
+priv fn known_keys(options: ApiKeyOptions) -> Vec<KnownKey> {
+    let out: Vec<KnownKey> = []
+    for k in options.keys {
+        out.push(KnownKey { digest: std.crypto.sha256(std.bytes.of_str(k.key)), principal: k.principal.clone() })
+    }
+    out
+}

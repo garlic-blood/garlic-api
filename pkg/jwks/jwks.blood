@@ -1,0 +1,150 @@
+/// Key sources for `plasma.jose.JwtKeys` that fetch an identity provider's signing keys, the
+/// way .NET's `AddJwtBearer` with an `Authority` does: [[Fetch]] reads a JWK Set URL, and
+/// [[Discover]] finds it through the provider's OpenID Connect discovery document.
+///
+/// Both cache the keys, fetch again when they're older than [[Options.max_age_secs]] or a
+/// token names a `kid` they don't know, and never fetch more often than
+/// [[Options.min_refetch_secs]], so tokens with made-up `kid`s can't turn every request into a
+/// fetch. A failed fetch keeps the keys from the last one that worked. Documents come through
+/// [[KeyFetch]]; provide [[KeyFetch.Https]] in production.
+namespace plasma.jwks
+
+/// How a source caches keys, after .NET's `ConfigurationManager`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// How long fetched keys are used before they're fetched again.
+    pub max_age_secs: i64 = 3600,
+    /// The least time between two fetches. .NET's `RefreshInterval` is the same five minutes.
+    pub min_refetch_secs: i64 = 300,
+}
+
+/// The keys at the JWK Set `url`, such as `https://www.googleapis.com/oauth2/v3/certs`.
+pub layer Fetch(url: str, options: Options): plasma.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache {})
+
+    fn find(kid: Option<str>) -> Vec<plasma.jose.JwtKey> { find_cached(cache, url, false, kid, options) }
+}
+
+/// The keys of the OpenID Provider `issuer`, from the `jwks_uri` in its discovery document at
+/// `$issuer/.well-known/openid-configuration` (OpenID Connect Discovery 1.0). The document must
+/// name `issuer` as its issuer exactly, so set it to the same string as
+/// `plasma.auth.JwtBearerOptions.issuer`.
+pub layer Discover(issuer: str, options: Options): plasma.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
+    let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache {})
+
+    fn find(kid: Option<str>) -> Vec<plasma.jose.JwtKey> { find_cached(cache, issuer, true, kid, options) }
+}
+
+priv struct Cache {
+    keys: Vec<plasma.jose.JwtKey> = []
+    /// When the last fetch that worked started, in Unix seconds.
+    fetched_at: Option<i64> = .None
+    /// When the last fetch started, whether or not it worked.
+    tried_at: Option<i64> = .None
+}
+
+/// The cached keys matching `kid`, fetching first when the cache is empty or old, or has no key
+/// named `kid`, and no fetch started in the last `options.min_refetch_secs`.
+priv fn find_cached(cache: std.sync.Shared<std.sync.Mutex<Cache>>, source: str, discover: bool, kid: Option<str>, options: Options) -> Vec<plasma.jose.JwtKey> needs { KeyFetch, std.sys.Clock } {
+    let now: i64 = std.time.wall_ns() / 1_000_000_000
+    let held: Cache = std.sync.Shared.with_mutex<Cache, Cache>(cache, |mut c: Cache| -> Cache { c.clone() })
+    let found: Vec<plasma.jose.JwtKey> = matching(held.keys, kid)
+    let fresh: bool = if held.fetched_at is .Some(at) { now - at < options.max_age_secs } else { false }
+    if fresh && (kid.is_none() || !found.is_empty()) { return found }
+    let go: bool = std.sync.Shared.with_mutex<Cache, bool>(cache, |mut c: Cache| -> bool {
+        let recent: bool = if c.tried_at is .Some(at) { now - at < options.min_refetch_secs } else { false }
+        if !recent { c.tried_at = .Some(now) }
+        !recent
+    })
+    if !go { return found }
+    let fetched: Result<Vec<plasma.jose.JwtKey>, str> = fetch_keys(source, discover)
+    let .Ok(keys) = fetched else { return found }
+    let out: Vec<plasma.jose.JwtKey> = matching(keys, kid)
+    std.sync.Shared.with_mutex<Cache, ()>(cache, |mut c: Cache| {
+        c.keys = keys.clone()
+        c.fetched_at = .Some(now)
+    })
+    out
+}
+
+priv fn matching(keys: Vec<plasma.jose.JwtKey>, kid: Option<str>) -> Vec<plasma.jose.JwtKey> {
+    let out: Vec<plasma.jose.JwtKey> = []
+    for k in keys {
+        if k.matches(kid) { out.push(k.clone()) }
+    }
+    out
+}
+
+/// The keys at `source`: a JWK Set URL, or with `discover`, the issuer whose discovery
+/// document names one.
+priv fn fetch_keys(source: str, discover: bool) -> Result<Vec<plasma.jose.JwtKey>, str> needs { KeyFetch } {
+    let url: str = source.clone()
+    if discover {
+        let base: str = if source.ends_with("/") { source[0..source.len() - 1].clone() } else { source.clone() }
+        let doc: str = KeyFetch.get("$base/.well-known/openid-configuration")?
+        let read: Result<(Option<str>, Option<str>), std.json.Bad> = try discovery_fields(doc)
+        let .Ok((named, jwks_uri)) = read else { return .Err("the discovery document isn't a JSON object") }
+        if named != .Some(source.clone()) { return .Err("the discovery document names another issuer") }
+        let .Some(u) = jwks_uri else { return .Err("the discovery document has no jwks_uri") }
+        url = u
+    }
+    let body: str = KeyFetch.get(url)?
+    let parsed: Result<Vec<plasma.jose.JwtKey>, plasma.jose.KeyError> = try plasma.jose.jwk_set(body)
+    match parsed {
+        .Ok(keys) => .Ok(keys),
+        .Err(e) => .Err(e.message),
+    }
+}
+
+priv fn discovery_fields(doc: str) -> (Option<str>, Option<str>) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(doc))
+    (c.opt_str("issuer")?, c.opt_str("jwks_uri")?)
+}
+
+// ── Fetching ────────────────────────────────────────────────────────────────────────────────
+
+/// Fetches the documents [[Fetch]] and [[Discover]] read. Tests provide their own.
+pub shareable service KeyFetch {
+    /// The body of a `2xx` answer to a `GET` of `url`, or why there wasn't one.
+    fn get(url: str) -> Result<str, str>
+}
+
+/// Fetches over HTTPS with `http`'s client and Blood's TLS (`http.tls.Live`, verifying the
+/// server against the system's roots), without following redirects, up to 1 MiB, and within 30
+/// seconds. Cleartext `http://` and private addresses are allowed only for loopback URLs, for
+/// local identity providers in development.
+pub layer KeyFetch.Https: KeyFetch needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn get(url: str) -> Result<str, str> {
+        let got: Result<(u16, str), http.ClientError> = try { provide { http.tls.Live } { https_get(url)? } }
+        match got {
+            .Ok((status, body)) => if status >= 200 && status < 300 { .Ok(body) } else { .Err("$url answered HTTP $status") },
+            .Err(e) => .Err("fetching $url failed: ${std.text.show(e)}"),
+        }
+    }
+}
+
+priv fn https_get(url: str) -> (u16, str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
+    let local: bool = is_loopback_url(url)
+    let config: http.StreamConfig = http.StreamConfig { allow_http: local, allow_private_ips: local, max_body_bytes: .Some(1 << 20) }
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 })
+    let s: http.HttpStream = http.HttpStream.open(req, config)?
+    defer http.HttpStream.close(move s)
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let .Some(chunk) = s.next_chunk()? else { break }
+        body.push_bytes(chunk)
+    }
+    (s.status(), body.to_str() ?? "")
+}
+
+/// Whether `url` is `http://` or `https://` on `localhost` or a loopback address.
+priv fn is_loopback_url(url: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(url)
+    for prefix in ["http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://[::1]", "https://[::1]"] {
+        if lower.starts_with(prefix) {
+            let rest: str = lower[prefix.len()..].clone()
+            if rest.is_empty() || rest.starts_with(":") || rest.starts_with("/") { return true }
+        }
+    }
+    false
+}

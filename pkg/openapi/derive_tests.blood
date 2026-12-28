@@ -1,0 +1,45 @@
+namespace plasma.openapi
+
+/// A color.
+@derive(Copy, std.Json)
+pub enum Color { Red, Green }
+
+@derive(Copy, std.Json)
+pub enum Shape { Dot, Circle { r: u64 } }
+
+/// One probe.
+@derive(std.Json)
+pub struct Probe {
+    pub id: u64,
+    /// Shown to people.
+    pub name: str = "",
+    pub tags: Vec<str> = [],
+    pub next: Option<i64> = .None,
+    pub color: Color,
+    pub shape: Shape = Shape.Dot,
+    priv secret: str = "",
+}
+
+/// Probes.
+@derive(Schemas)
+pub service ProbeApi {
+    /// Gets one.
+    fn get(id: u64, q: Option<str>) -> Probe fails { plasma.results.NotFound }
+    fn all() -> Vec<Probe>
+    fn create(input: Probe) -> http.With<Probe>
+    fn remove(id: u64) -> ()
+}
+
+test "the derived schemas follow std.Json's encoding" {
+    let v: std.json.Value = std.json.Value.parse(ProbeApi.schemas())?
+    assert v.get("doc")?.as_str() == .Some("Probes.")
+    let probe: str = v.get("components")?.get("Probe")?.encode()
+    assert probe == r##"{"type":"object","properties":{"id":{"type":"integer","minimum":0},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"next":{"anyOf":[{"type":"integer","format":"int64"},{"type":"null"}]},"color":{"$ref":"#/components/schemas/Color"},"shape":{"$ref":"#/components/schemas/Shape"}},"required":["id","color"]}"##
+    assert v.get("components")?.get("Color")?.encode() == r##"{"type":"string","enum":["Red","Green"]}"##
+    assert v.get("components")?.get("Shape")?.encode() == r##"{"oneOf":[{"type":"string","enum":["Dot"]},{"type":"object","properties":{"Circle":{"type":"object","properties":{"r":{"type":"integer","minimum":0}},"required":["r"]}},"required":["Circle"],"additionalProperties":false}]}"##
+    let ops: std.json.Value = v.get("operations")?
+    assert ops.get("get")?.encode() == r##"{"doc":"Gets one.","params":{"id":{"type":"integer","minimum":0},"q":{"anyOf":[{"type":"string"},{"type":"null"}]}},"result":{"$ref":"#/components/schemas/Probe"}}"##
+    assert ops.get("all")?.get("result")?.encode() == r##"{"type":"array","items":{"$ref":"#/components/schemas/Probe"}}"##
+    assert ops.get("create")?.get("result")?.encode() == r##"{"$ref":"#/components/schemas/Probe"}"##
+    assert ops.get("remove")?.get("result")?.is_null()
+}

@@ -1,0 +1,319 @@
+namespace plasma.authz
+
+@derive(http.Api)
+@http.api(prefix: "/v1")
+pub service AzTest {
+    @http.get(path: "/ping", public: true)
+    fn ping() -> str
+
+    @http.get(path: "/me")
+    fn me() -> str fails { http.Answered }
+
+    @http.get(path: "/admin")
+    fn admin_home() -> str
+
+    @http.get(path: "/admin/users")
+    fn admin_users() -> str
+
+    @http.get(path: "/administrators")
+    fn administrators() -> str
+
+    @http.post(path: "/notes")
+    fn write_note() -> str
+}
+
+/// Answers with the caller Authorize handed over, never authenticating again.
+priv layer AzTestLive: AzTest needs { Caller } {
+    fn ping() -> str {
+        match Caller.find() {
+            .Some(p) => "pong:${p.subject}",
+            .None => "pong",
+        }
+    }
+    fn me() -> str fails { http.Answered } {
+        let .Some(p) = Caller.find() else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+        let claims: Vec<str> = ["${c.0}=${c.1}" for c in p.claims]
+        "${p.scheme}:${p.subject}:${std.text.join(p.roles, ",")}:${std.text.join(p.scopes, ",")}:${std.text.join(claims, ",")}"
+    }
+    fn admin_home() -> str { "admin" }
+    fn admin_users() -> str { "users" }
+    fn administrators() -> str { "list" }
+    fn write_note() -> str { "written" }
+}
+
+priv fn az_options() -> AuthorizationOptions {
+    AuthorizationOptions {
+        policies: [
+            Policy.named("admin").require_role(["admin"]),
+            Policy.named("notes.write").require_scope(["notes:write", "notes:read"]),
+            Policy.named("staff").require_role(["staff"]).require_scope(["notes:write"]),
+        ],
+        rules: [require_group("/v1/admin/", "admin"), require_operation("write_note", "notes.write"), require_operation("write_note", "staff")],
+    }
+}
+
+/// How many times the wrapped authenticator ran.
+priv service AuthCount {
+    fn calls() -> u64
+}
+
+/// Counts calls to the authenticator below it.
+priv layer CountingAuth: plasma.auth.Authenticator, AuthCount needs { plasma.auth.Authenticator } {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn authenticate(req: http.Request) -> plasma.auth.AuthResult {
+        let _ = n.fetch_add(1, .SeqCst)
+        plasma.auth.Authenticator.authenticate(req)
+    }
+    fn challenge(failed: bool) -> str { plasma.auth.Authenticator.challenge(failed) }
+    fn calls() -> u64 { n.load(.SeqCst) }
+}
+
+test "Plan.compile refuses rules naming unknown operations, groups, or policies" {
+    let c: http.ApiContract = AzTest.contract()
+    let errors: Vec<str> = []
+    for o in [
+        AuthorizationOptions { rules: [require_operation("nope", "admin")], policies: [Policy.named("admin")] },
+        AuthorizationOptions { rules: [require_operation("me", "missing")] },
+        AuthorizationOptions { rules: [require_group("/v2", "admin")], policies: [Policy.named("admin")] },
+        AuthorizationOptions { fallback: .Policy("missing") },
+        AuthorizationOptions { policies: [Policy.named("admin").require_role(["admin"]), Policy.named("admin").require_role(["root"])] },
+    ] {
+        let compiled: Result<Plan, ConfigError> = try Plan.compile(c, o)
+        if compiled is .Err(e) { errors.push(e.message.clone()) } else { errors.push("") }
+    }
+    assert errors == [
+        "authorization rule names operation 'nope', which AzTest doesn't have",
+        "no authorization policy is named 'missing'",
+        "authorization rule names group '/v2', which AzTest doesn't have",
+        "no authorization policy is named 'missing'",
+        "two different authorization policies are named 'admin'",
+    ]
+    // The same policy listed twice is one policy.
+    let twice: AuthorizationOptions = AuthorizationOptions { policies: [Policy.named("admin"), Policy.named("admin")], rules: [require_operation("me", "admin")] }
+    assert (try Plan.compile(c, twice)).is_ok()
+}
+
+test "a group covers its own path and paths below it, not siblings sharing a prefix" {
+    let plan: Plan = Plan.compile(AzTest.contract(), az_options())?
+    let admin: Requirement = .Policies([Policy.named("admin").require_role(["admin"])])
+    assert plan.requirement(.Get, "/v1/admin") == admin
+    assert plan.requirement(.Get, "/v1/admin/users") == admin
+    assert plan.requirement(.Head, "/v1/admin/users") == admin
+    assert plan.requirement(.Get, "/v1/administrators") == .Authenticated
+    assert plan.requirement(.Get, "/v1/ping") == .Anonymous
+    // A route the contract doesn't describe is never left open.
+    assert plan.requirement(.Get, "/v1/unknown") == .Authenticated
+}
+
+test "allow_anonymous beats policies and the fallback, and Anonymous fallback opens the rest" {
+    let open: AuthorizationOptions = AuthorizationOptions {
+        policies: [Policy.named("admin").require_role(["admin"])],
+        rules: [require_group("/v1/admin", "admin"), allow_anonymous("admin_home")],
+        fallback: .Anonymous,
+    }
+    let plan: Plan = Plan.compile(AzTest.contract(), open)?
+    assert plan.requirement(.Get, "/v1/admin") == .Anonymous
+    assert plan.requirement(.Get, "/v1/me") == .Anonymous
+    assert plan.requirement(.Get, "/v1/admin/users") is .Policies(_)
+}
+
+test "the report lists every endpoint with what it requires, sorted by path" {
+    let options: AuthorizationOptions = az_options()
+    options.policies.push(Policy.named("acme").require_claim("tenant", ["acme", "beta"]).require_claim("email", []))
+    options.rules.push(require_operation("administrators", "acme"))
+    let plan: Plan = Plan.compile(AzTest.contract(), options)?
+    assert plan.report() == "GET     /v1/admin          admin (roles: admin)
+GET     /v1/admin/users    admin (roles: admin)
+GET     /v1/administrators acme (claim tenant: acme | beta; claim email)
+GET     /v1/me             authenticated
+POST    /v1/notes          notes.write (scopes: notes:write notes:read), staff (roles: staff; scopes: notes:write)
+GET     /v1/ping           anonymous
+"
+}
+
+test "assert_plan passes when the plan matches the report" {
+    assert_plan(AzTest.contract(), AuthorizationOptions { fallback: .Anonymous }, "GET     /v1/admin          anonymous
+GET     /v1/admin/users    anonymous
+GET     /v1/administrators anonymous
+GET     /v1/me             anonymous
+POST    /v1/notes          anonymous
+GET     /v1/ping           anonymous
+")?
+}
+
+@derive(http.Api)
+@http.api(prefix: "/kids")
+pub service AzKids {
+    @http.get(path: "/list")
+    fn list() -> str
+}
+
+/// Mounts a child before its own routes, so contract order and route ids differ: the contract
+/// lists `/p/kids/list` first, but the router numbers the parent's own routes first.
+@derive(http.Api)
+@http.api(prefix: "/p")
+pub service AzParent {
+    @http.mount(path: "/")
+    fn kids(mut r: http.At<AzKids.Routes>) -> http.Response
+
+    @http.get(path: "/open", public: true)
+    fn open() -> str
+
+    @http.post(path: "/open")
+    fn post_open() -> str
+}
+
+test "the route index answers by route id, wherever the app numbers its routes" {
+    let c: http.ApiContract = AzParent.contract()
+    assert [e.path.clone() for e in c.endpoints] == ["/p/kids/list", "/p/open", "/p/open"]
+    let plan: Plan = Plan.compile(c, AuthorizationOptions {
+        policies: [Policy.named("admin").require_role(["admin"])],
+        rules: [require_operation("post_open", "admin")],
+    })?
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    let _ = AzParent.Routes.register(mut b, 40)?
+    let router: http.Router = b.compile()?
+    let index: RouteIndex = plan.index(router)?
+    let admin: Requirement = .Policies([Policy.named("admin").require_role(["admin"])])
+    // Same path, two methods, two ids: each gets its own requirement.
+    assert router.route_pattern(40) == .Some("/p/open") && index.requirement(40) == .Anonymous
+    assert router.route_pattern(41) == .Some("/p/open") && index.requirement(41) == admin
+    assert router.route_pattern(42) == .Some("/p/kids/list") && index.requirement(42) == .Authenticated
+    // Ids no endpoint has are never open.
+    assert index.requirement(39) == .Authenticated && index.requirement(43) == .Authenticated && index.requirement(http.NO_ROUTE) == .Authenticated
+
+    // A contract for another API than the router serves refuses to start.
+    let other: Result<RouteIndex, ConfigError> = try Plan.compile(AzTest.contract(), AuthorizationOptions {})?.index(router)
+    assert other.err() == .Some(ConfigError { message: "GET /v1/ping is in the contract, but no route serves it" })
+}
+
+test "decide: anonymous allows, missing or bad credentials challenge, policies forbid" {
+    let ada: plasma.core.Principal = plasma.core.Principal { subject: "ada", scheme: "Bearer", roles: ["editor"], scopes: ["a", "b"], claims: [("tenant", "acme")] }
+    let editor: Policy = Policy.named("e").require_role(["admin", "editor"])
+    let scoped: Policy = Policy.named("s").require_scope(["a", "b"])
+    let acme: Policy = Policy.named("t").require_claim("tenant", ["acme", "beta"])
+    let has_email: Policy = Policy.named("m").require_claim("email", [])
+    assert decide(.Anonymous, .Failure("bad")) == .Allow
+    assert decide(.Authenticated, .NoResult) == .Challenge { failed: false }
+    assert decide(.Authenticated, .Failure("bad")) == .Challenge { failed: true }
+    assert decide(.Authenticated, .Success(ada.clone())) == .Allow
+    assert decide(.Policies([editor.clone(), scoped.clone(), acme.clone()]), .Success(ada.clone())) == .Allow
+    assert decide(.Policies([editor.clone(), has_email]), .Success(ada.clone())) == .Forbid { insufficient_scope: false }
+    assert decide(.Policies([Policy.named("y").require_role(["admin"])]), .Success(ada.clone())) == .Forbid { insufficient_scope: false }
+    assert decide(.Policies([Policy.named("z").require_claim("tenant", ["beta"])]), .Success(ada.clone())) == .Forbid { insufficient_scope: false }
+    // Only scopes missing: a token with them would pass.
+    assert decide(.Policies([Policy.named("x").require_scope(["a", "c"])]), .Success(ada.clone())) == .Forbid { insufficient_scope: true }
+    assert decide(.Policies([editor.clone(), Policy.named("x").require_scope(["c"])]), .Success(ada.clone())) == .Forbid { insufficient_scope: true }
+    // A scope and a role missing: new scopes alone wouldn't help.
+    assert decide(.Policies([Policy.named("x").require_scope(["c"]), Policy.named("y").require_role(["admin"])]), .Success(ada)) == .Forbid { insufficient_scope: false }
+}
+
+priv fn api_keys() -> plasma.auth.ApiKeyOptions {
+    plasma.auth.ApiKeyOptions {
+        keys: [
+            plasma.auth.ApiKey { key: "k-reporting-0123456789", principal: plasma.core.Principal { subject: "reporting", scheme: "", roles: ["reader"] } },
+            plasma.auth.ApiKey { key: "k-admin-9876543210", principal: plasma.core.Principal { subject: "ops", scheme: "", roles: ["admin"] } },
+        ],
+    }
+}
+
+test "API keys authenticate their principal, and unknown keys are refused with an ApiKey challenge" {
+    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let rules: AuthorizationOptions = az_options()
+    provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.get("/v1/ping").body_text()? == "pong"
+        assert srv.get("/v1/me").status == 401
+        let me = srv.call(http.TestReq.get("/v1/me").header("X-API-Key", "k-admin-9876543210"))
+        assert me.status == 200 && me.body_text()? == "ApiKey:ops:admin::"
+        assert srv.call(http.TestReq.get("/v1/admin/users").header("X-API-Key", "k-admin-9876543210")).status == 200
+        assert srv.call(http.TestReq.get("/v1/admin/users").header("X-API-Key", "k-reporting-0123456789")).status == 403
+        // Missing scopes, but an API key isn't a bearer token: no RFC 6750 challenge.
+        let unscoped = srv.call(http.TestReq.post("/v1/notes").header("X-API-Key", "k-admin-9876543210"))
+        assert unscoped.status == 403 && !unscoped.has_header("WWW-Authenticate")
+        for bad in ["k-admin-987654321", "k-admin-98765432100", "", "K-ADMIN-9876543210"] {
+            let res = srv.call(http.TestReq.get("/v1/me").header("X-API-Key", bad))
+            assert res.status == 401 && res.header("WWW-Authenticate") == .Some("ApiKey header=\"X-API-Key\"")
+        }
+    }
+}
+
+test "Authorize authenticates once and hands the caller to the handler, only for that request" {
+    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let rules: AuthorizationOptions = az_options()
+    provide { plasma.auth.Authenticator.ApiKeys(keys), CountingAuth, Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let me = srv.call(http.TestReq.get("/v1/me").header("X-API-Key", "k-admin-9876543210"))
+        assert me.body_text()? == "ApiKey:ops:admin::"
+        assert AuthCount.calls() == 1
+        // Public endpoints aren't authenticated, so their handlers see no caller, even one that
+        // sent a key, and a key some other layer checks costs nothing here.
+        assert srv.call(http.TestReq.get("/v1/ping").header("X-API-Key", "k-admin-9876543210")).body_text()? == "pong"
+        assert AuthCount.calls() == 1
+        // A refused request reaches no handler.
+        assert srv.call(http.TestReq.get("/v1/admin/users").header("X-API-Key", "k-reporting-0123456789")).status == 403
+        assert AuthCount.calls() == 2
+        // Nothing is left behind for whatever runs next.
+        assert Caller.find().is_none()
+    }
+}
+
+test "a bearer token's roles, scopes and other claims become the principal" {
+    let secret: str = "unit-test-secret-of-at-least-32-bytes"
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
+    let rules: AuthorizationOptions = az_options()
+    provide {
+        std.sys.Clock.Fixed,
+        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules),
+    } {
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let sign: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
+        let payload: str = "{\"iss\":\"iss\",\"aud\":[\"other\",\"aud\"],\"sub\":\"ada\",\"exp\":${now + 60},\"roles\":[\"admin\",\"editor\"],\"scp\":[\"read\"],\"scope\":\"write  read\",\"tenant\":\"acme\",\"groups\":[\"g1\",\"g2\"],\"n\":3}"
+        let t: str = jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str(payload), sign)?
+        let srv: http.TestServer = http.TestServer.new()?
+        let me = srv.call(http.TestReq.get("/v1/me").bearer(t))
+        // Other claims land in `claims`, one entry per value: strings as their text, numbers as
+        // their JSON text.
+        assert me.body_text()? == "Bearer:ada:admin,editor:read,write:iss=iss,aud=other,aud=aud,sub=ada,exp=60,tenant=acme,groups=g1,groups=g2,n=3"
+        assert srv.call(http.TestReq.get("/v1/admin/users").bearer(t)).status == 200
+
+        // A single-string role claim works too, and other schemes are left alone.
+        let single: str = jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str("{\"iss\":\"iss\",\"aud\":\"aud\",\"sub\":\"bo\",\"exp\":${now + 60},\"roles\":\"admin\"}"), sign)?
+        assert srv.call(http.TestReq.get("/v1/me").bearer(single)).body_text()?.starts_with("Bearer:bo:admin::")
+        let basic = srv.call(http.TestReq.get("/v1/me").header("Authorization", "Basic YWRhOnB3"))
+        assert basic.status == 401 && basic.header("WWW-Authenticate") == .Some("Bearer")
+    }
+}
+
+/// A token for `ada` from `iss` to `aud`, with `claims` (each starting with a comma) added.
+priv fn signed(key: jwt.SigningKey, now: i64, claims: str) -> str fails { jwt.Error } {
+    jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str("{\"iss\":\"iss\",\"aud\":\"aud\",\"sub\":\"ada\",\"exp\":${now + 60}$claims}"), key)?
+}
+
+test "a bearer token missing only scopes gets an insufficient_scope challenge naming them" {
+    let secret: str = "unit-test-secret-of-at-least-32-bytes"
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
+    let rules: AuthorizationOptions = az_options()
+    provide {
+        std.sys.Clock.Fixed,
+        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        Caller.Slot, AzTestLive, AzTest.App, http.Exchange.FromApp, Authorize(AzTest.contract(), rules),
+    } {
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let sign: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
+        let srv: http.TestServer = http.TestServer.new()?
+        // A staff member with one of the scopes: only scopes are missing.
+        let res = srv.call(http.TestReq.post("/v1/notes").bearer(signed(sign, now, ",\"roles\":\"staff\",\"scope\":\"notes:read\"")?))
+        assert res.status == 403
+        assert res.header("WWW-Authenticate") == .Some(r#"Bearer error="insufficient_scope", scope="notes:write notes:read""#)
+        assert res.content_type() == .Some("application/problem+json")
+        // Not staff: more scopes wouldn't help, so no challenge.
+        let not_staff = srv.call(http.TestReq.post("/v1/notes").bearer(signed(sign, now, ",\"scope\":\"notes:write notes:read\"")?))
+        assert not_staff.status == 403 && !not_staff.has_header("WWW-Authenticate")
+        // The role check alone refuses without a challenge too.
+        let role = srv.call(http.TestReq.get("/v1/admin").bearer(signed(sign, now, "")?))
+        assert role.status == 403 && !role.has_header("WWW-Authenticate")
+        assert srv.call(http.TestReq.post("/v1/notes").bearer(signed(sign, now, ",\"roles\":\"staff\",\"scope\":\"notes:read notes:write\"")?)).body_text()? == "written"
+    }
+}

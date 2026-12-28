@@ -1,0 +1,157 @@
+/// Serves the to-do API, or mints a development token for it (like `dotnet user-jwts create`).
+///
+///     export TODO_API_JWT_SECRET=$(openssl rand -hex 32)
+///     blood build todo_api.main -o /tmp/todo-api
+///     /tmp/todo-api serve 8080
+///     /tmp/todo-api serve 8080 --https-redirect   # behind a TLS proxy on this host
+///     TOKEN=$(/tmp/todo-api token ada --scope todos:write)
+///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/todos
+///     curl http://127.0.0.1:8080/openapi/v1.json
+namespace todo_api
+
+/// The `iss` and `aud` of this API's tokens.
+pub const ISSUER: str = "https://login.example.com"
+pub const AUDIENCE: str = "todo-api"
+
+/// Browser origins allowed to call the API.
+pub const ALLOWED_ORIGINS: [str; 1] = ["http://localhost:5173"]
+
+/// The CORS policy for [[ALLOWED_ORIGINS]].
+pub fn cors() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: [o.clone() for o in ALLOWED_ORIGINS],
+        allow_headers: "Authorization, Content-Type",
+        max_age_secs: .Some(600),
+    }
+}
+
+/// How bearer tokens are validated. This API's tokens are typed `at+jwt`, so it turns on the
+/// check that refuses ID tokens.
+pub fn bearer_options() -> plasma.auth.JwtBearerOptions {
+    plasma.auth.JwtBearerOptions { issuer: ISSUER, audience: AUDIENCE, token_type: .Some("at+jwt") }
+}
+
+/// A token for `subject` with `roles` and `scopes`, valid for an hour from `now`.
+pub fn dev_token(secret: [u8], subject: str, roles: Vec<str>, scopes: Vec<str>, now: i64) -> str fails { jwt.Error } {
+    let key: jwt.SigningKey = jwt.SigningKey.hs256(secret)?
+    let payload: str = "{\"iss\":${std.json.encode(ISSUER)},\"aud\":${std.json.encode(AUDIENCE)},\"sub\":${std.json.encode(subject)},\"iat\":$now,\"exp\":${now + 3600},\"roles\":${std.json.encode(roles)},\"scope\":${std.json.encode(std.text.join(scopes, " "))}}"
+    jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "at+jwt"), std.bytes.of_str(payload), key)?
+}
+
+priv const USAGE: str = "usage: todo_api serve [PORT] [--https-redirect] | todo_api token SUBJECT [--role ROLE]... [--scope SCOPE]..."
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let .Some(secret) = std.sys.Env.var("TODO_API_JWT_SECRET") else {
+        std.sys.Stdio.eprintln("todo_api: set TODO_API_JWT_SECRET to at least 32 random bytes")
+        return 2
+    }
+    if args.len() >= 2 && args[0] == "token" {
+        let roles: Vec<str> = []
+        let scopes: Vec<str> = []
+        let i: u64 = 2
+        while i + 1 < args.len() {
+            if args[i] == "--role" { roles.push(args[i + 1].clone()) } else if args[i] == "--scope" { scopes.push(args[i + 1].clone()) } else { break }
+            i += 2
+        }
+        if i != args.len() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let minted: Result<str, jwt.Error> = try dev_token(std.bytes.of_str(secret), args[1], roles, scopes, now)
+        match minted {
+            .Ok(token) => {
+                let wrote: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("$token\n"))
+                return if wrote.is_ok() { 0 } else { 1 }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("todo_api: ${std.text.show(e)}")
+                return 1
+            },
+        }
+    }
+    // `serve [PORT] [--https-redirect]`, the flag anywhere after `serve`.
+    let https_redirect: bool = false
+    let rest: Vec<str> = []
+    for i in 1u64..args.len() {
+        if args[i] == "--https-redirect" { https_redirect = true } else { rest.push(args[i].clone()) }
+    }
+    if rest.len() > 1 || (args.len() >= 1 && args[0] != "serve") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let verifying: Result<jwt.VerifyingKey, jwt.Error> = try jwt.VerifyingKey.hs256(std.bytes.of_str(secret))
+    let .Ok(key) = verifying else {
+        std.sys.Stdio.eprintln("todo_api: TODO_API_JWT_SECRET must be at least 32 bytes")
+        return 2
+    }
+    let served: Result<(), str> = try {
+        let port: u16 = if rest.len() == 1 { std.num.parse_u64(rest[0])?.to_u16() } else { 8080 }
+        let contract: http.ApiContract = Todos.contract()
+        let rules: plasma.authz.AuthorizationOptions = authorization()
+        let bearer: plasma.auth.JwtBearerOptions = bearer_options()
+        let origins: http.CorsConfig = cors()
+        let headers: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {}
+        let redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: https_redirect }
+        let document: str = openapi()?
+        // Fail on a bad rule now, not once per thread.
+        let _plan: plasma.authz.Plan = plasma.authz.Plan.compile(contract, rules)?
+        std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json")
+        if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
+        let proxy: plasma.harden.ForwardedOptions = forwarding()
+        let limits: plasma.harden.RateLimitOptions = rate_limits()
+        // The store, the authenticator and the rate-limit counters are shareable, so every
+        // thread sees the same to-dos and counts against the same limits. Each thread builds
+        // its own request pipeline around them.
+        provide {
+            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer),
+            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        } {
+            plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers, redirect) }?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        plasma.authz.ConfigError { message } => .Err(message),
+        plasma.harden.ConfigError { message } => .Err(message),
+        plasma.openapi.DocumentError { message } => .Err(message),
+        std.Malformed { .. } => .Err("PORT must be a number"),
+        std.Overflow { .. } => .Err("PORT is too large"),
+    }
+    if served is .Err(message) {
+        std.sys.Stdio.eprintln("todo_api: $message")
+        return 1
+    }
+    0
+}
+
+/// One thread of the server: its request pipeline around the shared store and authenticator.
+priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: http.CorsConfig, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    try {
+        provide {
+            plasma.authz.Caller.Slot,
+            TodosApp,
+            http.Exchange.FromApp,
+            plasma.authz.Authorize(contract, rules),
+            plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
+            plasma.harden.RequestTimeouts(contract, timeouts()),
+            plasma.harden.RateLimit(contract, rate_limits()),
+            plasma.harden.Cors(origins),
+            // Off unless `--https-redirect`: without a TLS proxy in front, local plain-http
+            // clients would be sent to an https port nobody serves.
+            plasma.harden.HttpsRedirection(redirect),
+            plasma.harden.AllowedHosts(allowed_hosts()),
+            plasma.harden.SecurityHeaders(headers),
+            http.SseHub.None,
+            http.Ticker.None,
+        } {
+            plasma.host.serve_on(listener)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        // `main` compiled the rules before serving, so this doesn't happen.
+        plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+    }
+}

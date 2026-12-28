@@ -1,0 +1,119 @@
+namespace plasma.jwks
+
+/// What the fake identity provider serves, and every URL it was asked for.
+priv struct Web {
+    docs: Vec<(str, str)> = []
+    asked: Vec<str> = []
+}
+
+/// Sets what the fake identity provider serves and reads what it was asked.
+priv shareable service WebControl {
+    fn serve(url: str, body: str)
+    fn asked() -> Vec<str>
+}
+
+/// A [[KeyFetch]] that serves documents from memory; unknown URLs fail.
+priv layer FakeWeb: KeyFetch, WebControl {
+    let web: std.sync.Shared<std.sync.Mutex<Web>> = std.sync.Shared.new_mutex<Web>(Web {})
+
+    fn get(url: str) -> Result<str, str> {
+        std.sync.Shared.with_mutex<Web, Result<str, str>>(web, |mut w: Web| -> Result<str, str> {
+            w.asked.push(url.clone())
+            let found: Result<str, str> = .Err("404")
+            for d in w.docs {
+                if d.0 == url { found = .Ok(d.1.clone()) }
+            }
+            found
+        })
+    }
+
+    fn serve(url: str, body: str) {
+        std.sync.Shared.with_mutex<Web, ()>(web, |mut w: Web| {
+            w.docs.retain(|d: (str, str)| -> bool { d.0 != url })
+            w.docs.push((url.clone(), body.clone()))
+        })
+    }
+
+    fn asked() -> Vec<str> {
+        std.sync.Shared.with_mutex<Web, Vec<str>>(web, |mut w: Web| -> Vec<str> { w.asked.clone() })
+    }
+}
+
+priv const KEYS_URL: str = "https://login.example.com/keys"
+
+priv fn kids(keys: Vec<plasma.jose.JwtKey>) -> Vec<str> {
+    [k.kid.clone() ?? "" for k in keys]
+}
+
+priv fn advance(secs: i64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: secs * 1_000_000_000 })
+}
+
+test "keys are cached, and an unknown kid fetches again at most once per refetch interval" {
+    provide { std.sys.Clock.Test, FakeWeb, Fetch(KEYS_URL, Options { max_age_secs: 3600, min_refetch_secs: 300 }) } {
+        WebControl.serve(KEYS_URL, JWKS_V1)
+        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
+        assert kids(plasma.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
+        assert WebControl.asked().len() == 1
+
+        // The provider rotates in rsa-2. A token naming it arrives before the refetch interval
+        // has passed since the first fetch: no fetch, so made-up kids can't force one.
+        WebControl.serve(KEYS_URL, JWKS_V2)
+        advance(10)
+        assert plasma.jose.JwtKeys.find(.Some("rsa-2")).is_empty()
+        assert plasma.jose.JwtKeys.find(.Some("made-up")).is_empty()
+        assert WebControl.asked().len() == 1
+
+        // After it, the unknown kid fetches again and finds the new key.
+        advance(300)
+        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-2"))) == ["rsa-2"]
+        assert WebControl.asked().len() == 2
+        // A kid that's still unknown doesn't fetch again right away.
+        assert plasma.jose.JwtKeys.find(.Some("made-up")).is_empty()
+        assert WebControl.asked().len() == 2
+    }
+}
+
+test "old keys are fetched again, and a failed fetch keeps the last keys that worked" {
+    provide { std.sys.Clock.Test, FakeWeb, Fetch(KEYS_URL, Options { max_age_secs: 3600, min_refetch_secs: 300 }) } {
+        WebControl.serve(KEYS_URL, JWKS_V1)
+        assert plasma.jose.JwtKeys.find(.None).len() == 4
+        advance(3600)
+        WebControl.serve(KEYS_URL, "not json")
+        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
+        assert WebControl.asked().len() == 2
+        advance(300)
+        WebControl.serve(KEYS_URL, JWKS_V2)
+        assert plasma.jose.JwtKeys.find(.None).len() == 5
+        assert WebControl.asked().len() == 3
+    }
+}
+
+test "discovery reads jwks_uri from the issuer's metadata, which must name the same issuer" {
+    let metadata: str = "https://login.example.com/.well-known/openid-configuration"
+    provide { std.sys.Clock.Test, FakeWeb, Discover("https://login.example.com", Options {}) } {
+        WebControl.serve(metadata, DISCOVERY)
+        WebControl.serve(KEYS_URL, JWKS_V1)
+        assert kids(plasma.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
+        assert WebControl.asked() == [metadata.clone(), KEYS_URL]
+    }
+    provide { std.sys.Clock.Test, FakeWeb, Discover("https://login.example.com", Options {}) } {
+        WebControl.serve(metadata, DISCOVERY.replace("https://login.example.com\",\"jwks_uri", "https://evil.example.com\",\"jwks_uri"))
+        WebControl.serve(KEYS_URL, JWKS_V1)
+        assert plasma.jose.JwtKeys.find(.Some("ec-1")).is_empty()
+        assert WebControl.asked() == [metadata.clone()]
+    }
+}
+
+test "only loopback URLs may use cleartext HTTP" {
+    for (url, local) in [
+        ("http://localhost:8080/keys", true),
+        ("http://127.0.0.1/keys", true),
+        ("https://[::1]:4443", true),
+        ("http://localhost.evil.com/keys", false),
+        ("http://127.0.0.1.nip.io/keys", false),
+        ("https://login.example.com/keys", false),
+    ] {
+        assert is_loopback_url(url) == local
+    }
+}

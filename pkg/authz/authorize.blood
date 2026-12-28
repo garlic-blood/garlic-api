@@ -1,0 +1,512 @@
+/// Authorization in the style of ASP.NET Core: named [[Policy]] values (`AddAuthorization`),
+/// rules that attach them to endpoints or route groups (`RequireAuthorization`,
+/// `AllowAnonymous`), and a fallback policy for every endpoint no rule names.
+///
+/// In code, declare the rules on the service with `@derive(plasma.authz.Authorization)` and
+/// `@plasma.authz.require(policy: P)`, where `P` is a [[PolicyType]], so a misspelled policy or
+/// operation doesn't compile. [[AuthorizationOptions]] carries the same rules as values, for
+/// policies that come from configuration.
+///
+/// The fallback requires an authenticated caller, so an endpoint is protected unless it opts
+/// out with `@http.get(path: ..., public: true)` or `@plasma.authz.anonymous`: forgetting to
+/// protect a new endpoint fails closed. [[Authorize]] enforces all of it as `http.Exchange`
+/// middleware that answers before the request body is read, and hands the caller it
+/// authenticated to the app through [[Caller]].
+namespace plasma.authz
+
+/// A named set of requirements, like a .NET authorization policy. Every requirement must hold.
+@derive(Eq, Show)
+pub struct Policy {
+    pub name: str,
+    /// The caller needs at least one of these roles (`RequireRole`). Empty for no role check.
+    pub roles: Vec<str> = [],
+    /// The caller needs every one of these scopes. Empty for no scope check.
+    pub scopes: Vec<str> = [],
+    /// For each claim, the caller needs one of its values (`RequireClaim`). An empty value list
+    /// only requires the claim to be present.
+    pub claims: Vec<(str, Vec<str>)> = [],
+}
+
+/// A policy that only requires an authenticated caller (`RequireAuthenticatedUser`).
+pub fn Policy.named(name: str) -> Policy { Policy { name: name.clone() } }
+
+/// `p` also requiring one of `roles`.
+pub fn Policy.require_role(move p: Policy, roles: [str]) -> Policy {
+    for r in roles { p.roles.push(r.clone()) }
+    p
+}
+
+/// `p` also requiring every one of `scopes`.
+pub fn Policy.require_scope(move p: Policy, scopes: [str]) -> Policy {
+    for s in scopes { p.scopes.push(s.clone()) }
+    p
+}
+
+/// `p` also requiring claim `name` with one of `values`, or present at all when `values` is
+/// empty.
+pub fn Policy.require_claim(move p: Policy, name: str, values: [str]) -> Policy {
+    let vs: Vec<str> = []
+    for v in values { vs.push(v.clone()) }
+    p.claims.push((name.clone(), vs))
+    p
+}
+
+/// Whether `user` meets every requirement of `p`.
+pub fn Policy.allows(p: Policy, user: plasma.core.Principal) -> bool {
+    meets_roles_and_claims(p, user) && has_scopes(p, user)
+}
+
+priv fn has_scopes(p: Policy, user: plasma.core.Principal) -> bool {
+    for s in p.scopes {
+        if !user.has_scope(s) { return false }
+    }
+    true
+}
+
+priv fn meets_roles_and_claims(p: Policy, user: plasma.core.Principal) -> bool {
+    if !p.roles.is_empty() {
+        let any: bool = false
+        for r in p.roles {
+            if user.has_role(r) { any = true }
+        }
+        if !any { return false }
+    }
+    for c in p.claims {
+        if c.1.is_empty() {
+            if user.claim(c.0).is_none() { return false }
+        } else {
+            let any: bool = false
+            for v in c.1 {
+                if user.has_claim(c.0, v) { any = true }
+            }
+            if !any { return false }
+        }
+    }
+    true
+}
+
+/// Attaches a policy to endpoints, or lets anonymous callers reach them.
+@derive(Eq, Show)
+pub struct EndpointRule {
+    /// The `@derive(http.Api)` operation name this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers: every endpoint whose path is this prefix or under it.
+    pub group: str = "",
+    /// The policy, or `""` with `anonymous`.
+    pub policy: str = "",
+    pub anonymous: bool = false,
+}
+
+/// `.RequireAuthorization(policy)` on the endpoint for `operation`, for rules read from
+/// configuration. In code, write `@plasma.authz.require(policy: P)` on the operation.
+pub fn require_operation(operation: str, policy: str) -> EndpointRule {
+    EndpointRule { operation: operation.clone(), policy: policy.clone() }
+}
+
+/// `MapGroup(group).RequireAuthorization(policy)`: every endpoint under the path `group`.
+pub fn require_group(group: str, policy: str) -> EndpointRule {
+    EndpointRule { group: group.clone(), policy: policy.clone() }
+}
+
+/// `.AllowAnonymous()` on the endpoint for `operation`, for rules read from configuration. In
+/// code, write `@plasma.authz.anonymous` on the operation, or `public: true` on its route.
+pub fn allow_anonymous(operation: str) -> EndpointRule {
+    EndpointRule { operation: operation.clone(), anonymous: true }
+}
+
+/// What applies to endpoints no rule covers (.NET's `FallbackPolicy`).
+@derive(Eq, Show)
+pub enum Fallback {
+    /// An authenticated caller. The default.
+    Authenticated,
+    /// The named policy.
+    Policy(str),
+    /// Anyone. Endpoints are open unless a rule protects them, as in .NET without a fallback.
+    Anonymous,
+}
+
+/// The policies and the rules that attach them.
+pub struct AuthorizationOptions {
+    pub policies: Vec<Policy> = [],
+    pub rules: Vec<EndpointRule> = [],
+    pub fallback: Fallback = Fallback.Authenticated,
+}
+
+/// Options that name something that doesn't exist. [[Authorize]] refuses to start with them,
+/// as .NET throws for an unknown policy name.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// What one endpoint requires.
+@derive(Eq, Show)
+pub enum Requirement {
+    Anonymous,
+    Authenticated,
+    /// Every policy must allow the caller.
+    Policies(Vec<Policy>),
+}
+
+/// One endpoint and what it requires.
+priv struct PlannedEndpoint {
+    method: http.Method,
+    path: str,
+    need: Requirement,
+}
+
+/// Every endpoint's requirement, worked out once at startup.
+pub struct Plan {
+    priv endpoints: Vec<PlannedEndpoint>,
+}
+
+/// The requirement of each endpoint in `contract` under `options`. Fails when a rule names an
+/// operation, a group or a policy that doesn't exist, or two different policies share a name.
+pub fn Plan.compile(contract: http.ApiContract, options: AuthorizationOptions) -> Plan fails { ConfigError } {
+    for i in 0..options.policies.len() {
+        for j in 0..i {
+            let a: Policy = options.policies[j]
+            let b: Policy = options.policies[i]
+            if a.name == b.name && a != b { fail ConfigError { message: "two different authorization policies are named '${a.name}'" } }
+        }
+    }
+    for r in options.rules {
+        if !r.anonymous { let _ = find_policy(options, r.policy)? }
+        let covers: bool = false
+        for ep in contract.endpoints {
+            if rule_covers(r, ep) { covers = true }
+        }
+        if !covers {
+            let what: str = if r.operation.is_empty() { "group '${r.group}'" } else { "operation '${r.operation}'" }
+            fail ConfigError { message: "authorization rule names $what, which ${contract.name} doesn't have" }
+        }
+    }
+    if options.fallback is .Policy(name) { let _ = find_policy(options, name)? }
+    let endpoints: Vec<PlannedEndpoint> = []
+    for ep in contract.endpoints {
+        endpoints.push(PlannedEndpoint { method: ep.method, path: ep.path.clone(), need: requirement_of(ep, options)? })
+    }
+    Plan { endpoints }
+}
+
+/// What the endpoint `method path` requires, for tools that describe the plan, such as an
+/// OpenAPI document. [[Authorize]] looks requests up by route id instead, with [[Plan.index]].
+/// A `HEAD` request uses its `GET` route. An endpoint the plan doesn't know (a route registered
+/// outside the contract) gets the strictest answer the fallback allows: authenticated.
+pub fn Plan.requirement(plan: Plan, method: http.Method, path: str) -> Requirement {
+    for e in plan.endpoints {
+        if e.method == method && e.path == path { return e.need.clone() }
+    }
+    if method is .Head {
+        for e in plan.endpoints {
+            if e.method is .Get && e.path == path { return e.need.clone() }
+        }
+    }
+    .Authenticated
+}
+
+/// The plan as text, one endpoint per line, sorted by path and then method:
+///
+///     GET    /api/health       anonymous
+///     POST   /api/todos        todos.write (scopes: todos:write)
+///
+/// Keep it in a test with [[assert_plan]], so that a change that opens an endpoint or loosens a
+/// policy changes the test too and shows up in review.
+pub fn Plan.report(plan: Plan) -> str {
+    let rows: Vec<(str, str, str)> = []
+    let width: u64 = 0
+    for e in plan.endpoints {
+        if e.path.len() > width { width = e.path.len() }
+        rows.push((e.path.clone(), e.method.name(), describe(e.need)))
+    }
+    rows.sort_by(|a: (str, str, str), b: (str, str, str)| -> std.Ordering {
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    })
+    let out: str = ""
+    for r in rows {
+        out.push("${pad(r.1, 7)} ${pad(r.0, width)} ${r.2}\n")
+    }
+    out
+}
+
+/// Asserts that `contract` under `options` compiles to the plan `want`, as [[Plan.report]]
+/// writes it. Call it from the app's tests with the report as a string; when it fails, it
+/// prints the current report next to `want`.
+pub fn assert_plan(contract: http.ApiContract, options: AuthorizationOptions, want: str) needs { std.test.Asserts } fails { ConfigError } {
+    let got: str = Plan.compile(contract, options)?.report()
+    assert got == want
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn describe(need: Requirement) -> str {
+    match need {
+        .Anonymous => "anonymous",
+        .Authenticated => "authenticated",
+        .Policies(policies) => {
+            let parts: Vec<str> = []
+            for p in policies {
+                let details: Vec<str> = []
+                if !p.roles.is_empty() { details.push("roles: ${std.text.join(p.roles, " | ")}") }
+                if !p.scopes.is_empty() { details.push("scopes: ${std.text.join(p.scopes, " ")}") }
+                for c in p.claims {
+                    if c.1.is_empty() { details.push("claim ${c.0}") } else { details.push("claim ${c.0}: ${std.text.join(c.1, " | ")}") }
+                }
+                parts.push(if details.is_empty() { p.name.clone() } else { "${p.name} (${std.text.join(details, "; ")})" })
+            }
+            std.text.join(parts, ", ")
+        },
+    }
+}
+
+priv fn find_policy(options: AuthorizationOptions, name: str) -> Policy fails { ConfigError } {
+    for p in options.policies {
+        if p.name == name { return p.clone() }
+    }
+    fail ConfigError { message: "no authorization policy is named '$name'" }
+}
+
+priv fn rule_covers(r: EndpointRule, ep: http.EndpointContract) -> bool {
+    if !r.operation.is_empty() { return r.operation == ep.operation }
+    under_group(ep.path, r.group)
+}
+
+/// Whether `path` is `group` or below it, on a segment boundary: `/admin` covers `/admin` and
+/// `/admin/users`, not `/administrators`.
+priv fn under_group(path: str, group: str) -> bool {
+    let g: str = if group.len() > 1 && group.ends_with("/") { group[..group.len() - 1].clone() } else { group.clone() }
+    if g == "/" || g.is_empty() { return true }
+    path == g || path.starts_with("$g/")
+}
+
+priv fn requirement_of(ep: http.EndpointContract, options: AuthorizationOptions) -> Requirement fails { ConfigError } {
+    if ep.is_public { return .Anonymous }
+    let policies: Vec<Policy> = []
+    for r in options.rules {
+        if !rule_covers(r, ep) { continue }
+        if r.anonymous { return .Anonymous }
+        policies.push(find_policy(options, r.policy)?)
+    }
+    if !policies.is_empty() { return .Policies(policies) }
+    match options.fallback {
+        .Authenticated => .Authenticated,
+        .Anonymous => .Anonymous,
+        .Policy(name) => .Policies([find_policy(options, name)?]),
+    }
+}
+
+/// A [[Plan]] keyed by the route ids of a compiled router, which `http` gives each request, so
+/// finding a request's requirement takes one lookup instead of comparing paths.
+pub struct RouteIndex {
+    priv needs: Vec<Requirement>,
+    priv by_route: Map<u32, u64>,
+}
+
+/// The plan's requirements by the route id `router` gives each endpoint. Fails when an endpoint
+/// of the contract isn't one of `router`'s routes, which means the contract describes another
+/// API than the one being served.
+pub fn Plan.index(plan: Plan, router: http.Router) -> RouteIndex fails { ConfigError } {
+    let needs: Vec<Requirement> = []
+    let by_route: Map<u32, u64> = Map.new()
+    for e in plan.endpoints {
+        let hit: http.Hit = http.Hit { index: 0, params: [], query: "" }
+        // A path template matches its own route: `{id}` is a parameter value like any other.
+        let found: Option<u32> = match router.resolve(e.method, e.path, "", mut hit) {
+            .Some { index } => if router.route_pattern(index.to_u32()) == .Some(e.path[..]) { .Some(index.to_u32()) } else { .None },
+            _ => .None,
+        }
+        let .Some(id) = found else { fail ConfigError { message: "${e.method.name()} ${e.path} is in the contract, but no route serves it" } }
+        by_route.insert(id, needs.len())
+        needs.push(e.need.clone())
+    }
+    RouteIndex { needs, by_route }
+}
+
+/// What the route `route_id` requires. A `HEAD` request carries its `GET` route's id. A route
+/// the plan doesn't describe requires an authenticated caller.
+pub fn RouteIndex.requirement(index: RouteIndex, route_id: u32) -> Requirement {
+    match index.by_route.lookup(route_id) {
+        .Some(i) => index.needs[i].clone(),
+        .None => .Authenticated,
+    }
+}
+
+/// What to do with a request.
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    Allow,
+    /// `401`: no valid credentials. `failed` when credentials were sent but didn't verify.
+    Challenge { failed: bool },
+    /// `403`: authenticated, but not allowed. `insufficient_scope` when scopes are all the
+    /// caller lacks: a token with the endpoint's scopes would be allowed.
+    Forbid { insufficient_scope: bool },
+}
+
+/// The decision for a caller authenticated as `auth` on an endpoint requiring `need`.
+pub fn decide(need: Requirement, auth: plasma.auth.AuthResult) -> Decision {
+    if need is .Anonymous { return .Allow }
+    let user: plasma.core.Principal = match auth {
+        .Success(p) => p,
+        .NoResult => return .Challenge { failed: false },
+        .Failure(_) => return .Challenge { failed: true },
+    }
+    if need is .Policies(policies) {
+        let refused: bool = false
+        let only_scopes: bool = true
+        for p in policies {
+            if !p.allows(user) {
+                refused = true
+                if !meets_roles_and_claims(p, user) { only_scopes = false }
+            }
+        }
+        if refused { return .Forbid { insufficient_scope: only_scopes } }
+    }
+    .Allow
+}
+
+/// Every scope `need`'s policies require, once each.
+priv fn scopes_of(need: Requirement) -> Vec<str> {
+    let out: Vec<str> = []
+    if need is .Policies(policies) {
+        for p in policies {
+            for s in p.scopes {
+                if !out.contains(s) { out.push(s.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The caller [[Authorize]] authenticated for the request being handled. The app reads it
+/// instead of authenticating the request a second time, which would double the work of token
+/// introspection or key fetching, and could refuse a token that expired in between:
+///
+///     fn handle(mut req: http.Request) -> http.Response {
+///         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
+///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.App } { http.App.handle(mut req) }
+///     }
+///
+/// Provide [[Caller.Slot]] once, next to the app's other services.
+pub service Caller {
+    /// The caller, or `.None` on endpoints anonymous callers may reach, where [[Authorize]]
+    /// doesn't authenticate.
+    fn find() -> Option<plasma.core.Principal>
+    /// Sets the caller of the request about to be handled. [[Authorize]] calls it.
+    fn set(caller: Option<plasma.core.Principal>)
+}
+
+/// Holds the caller of the request being handled.
+pub layer Caller.Slot: Caller {
+    let current: std.sync.Mutex<Option<plasma.core.Principal>> = std.sync.Mutex.new(.None)
+
+    fn find() -> Option<plasma.core.Principal> {
+        std.sync.Mutex.with<Option<plasma.core.Principal>, Option<plasma.core.Principal>>(current, |mut c: Option<plasma.core.Principal>| -> Option<plasma.core.Principal> { c.clone() })
+    }
+
+    fn set(caller: Option<plasma.core.Principal>) {
+        std.sync.Mutex.with<Option<plasma.core.Principal>, ()>(current, |mut c: Option<plasma.core.Principal>| { c = caller.clone() })
+    }
+}
+
+/// One request, from its head to its handler.
+@derive(Copy, Eq, std.Hash)
+priv struct Flight {
+    conn: u64,
+    request: u64,
+}
+
+/// Callers authenticated from a request head whose handler hasn't run yet. Past this many, the
+/// oldest are dropped and their handlers authenticate again, so a request whose body never
+/// arrives can't hold memory.
+priv const MAX_PENDING: u64 = 4096
+
+/// `UseAuthentication()` plus `UseAuthorization()` for the API described by `contract`:
+/// authenticates each matched request once and answers `401` or `403` from its head, before the
+/// body is read. Unmatched requests pass through to their `404` or `405`. While the handler
+/// runs, [[Caller]] holds the caller it authenticated. Provide it after `http.Exchange.FromApp`
+/// and the app's layers, with [[Caller.Slot]].
+///
+/// A `403` for missing scopes carries `WWW-Authenticate: Bearer error="insufficient_scope"`
+/// with the scopes the endpoint requires (RFC 6750), when the caller sent a bearer token.
+pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): http.Exchange needs { http.Exchange, plasma.auth.Authenticator, Caller } fails { ConfigError } {
+    let plan: Plan = Plan.compile(contract, options)?
+    let router: http.Router = served_routes()?
+    let routes: RouteIndex = Plan.index(plan, router)?
+    let pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>> = std.sync.Mutex.new(Map.new())
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let flight: Flight = Flight { conn: meta.conn_id.raw(), request: meta.request_id }
+        let caller: Option<plasma.core.Principal> = .None
+        if meta.match_status == 200 {
+            let need: Requirement = routes.requirement(meta.route_id)
+            if !(need is .Anonymous) {
+                let auth: plasma.auth.AuthResult = plasma.auth.Authenticator.authenticate(req)
+                match decide(need, auth) {
+                    .Allow => if auth is .Success(p) { caller = .Some(p) },
+                    .Challenge { failed } => return reply(pending, flight, move plasma.results.unauthorized(plasma.auth.Authenticator.challenge(failed))),
+                    .Forbid { insufficient_scope } => {
+                        let bearer: bool = auth is .Success(p) && p.scheme == "Bearer"
+                        return reply(pending, flight, move forbidden(need, insufficient_scope && bearer))
+                    },
+                }
+            }
+        }
+        let verdict: http.ExchangeHeadVerdict = http.Exchange.check_head(meta, req)
+        if verdict is .Reply(_) {
+            forget(pending, flight)
+        } else {
+            std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
+                if m.len() >= MAX_PENDING { m = Map.new() }
+                m.insert(flight, caller.clone())
+            })
+        }
+        verdict
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let flight: Flight = Flight { conn: meta.conn_id.raw(), request: meta.request_id }
+        let taken: Option<Option<plasma.core.Principal>> = std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, Option<Option<plasma.core.Principal>>>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| -> Option<Option<plasma.core.Principal>> { m.remove(flight) })
+        let caller: Option<plasma.core.Principal> = match taken {
+            .Some(c) => c,
+            // Dropped past MAX_PENDING: the head was allowed, so only the caller is missing.
+            .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None },
+        }
+        Caller.set(caller)
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        Caller.set(.None)
+        out
+    }
+    ..
+}
+
+/// The routes of the `http.Exchange` below, compiled the way the server compiles them.
+priv fn served_routes() -> http.Router needs { http.Exchange } fails { ConfigError } {
+    let compiled: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+    match compiled {
+        .Ok(r) => r,
+        .Err(_) => fail ConfigError { message: "the routes below Authorize conflict" },
+    }
+}
+
+priv fn reply(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight, move res: http.Response) -> http.ExchangeHeadVerdict {
+    forget(pending, flight)
+    http.ExchangeHeadVerdict.Reply(move res)
+}
+
+priv fn forget(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight) {
+    std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
+        let _ = m.remove(flight)
+    })
+}
+
+/// A `403` problem, with an RFC 6750 `insufficient_scope` challenge naming `need`'s scopes when
+/// `insufficient_scope`.
+priv fn forbidden(need: Requirement, insufficient_scope: bool) -> http.Response {
+    let res: http.Response = plasma.results.forbidden()
+    if !insufficient_scope { return res }
+    res.with_header("WWW-Authenticate", plasma.auth.bearer_challenge_value("insufficient_scope", "", scopes_of(need), ""))
+}

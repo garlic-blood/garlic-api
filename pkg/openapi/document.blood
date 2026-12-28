@@ -1,0 +1,379 @@
+/// OpenAPI 3.1 documents, after .NET's `AddOpenApi()` and `MapOpenApi()`.
+///
+/// [[document]] joins three things an app already has: the route contract `@derive(http.Api)`
+/// emits (paths, parameter locations, statuses, error types), the schemas
+/// `@derive(plasma.openapi.Schemas)` works out at compile time, and the `plasma.authz` rules,
+/// so every operation shows the security, scopes and `401`/`403` answers `Authorize` enforces.
+/// [[Serve]] answers the document at `/openapi/v1.json`.
+namespace plasma.openapi
+
+/// The document's `info`.
+pub struct Info {
+    pub title: str = "API",
+    pub version: str = "1.0.0",
+    pub description: str = "",
+}
+
+/// How callers authenticate, published under `components.securitySchemes`. Every protected
+/// operation lists each scheme as an alternative.
+@derive(Eq, Show)
+pub enum SecurityScheme {
+    /// `Authorization: Bearer`, as `plasma.auth.Authenticator.JwtBearer` reads it.
+    Bearer { format: str = "JWT" },
+    /// A key in a header, as `plasma.auth.Authenticator.ApiKeys` reads it.
+    ApiKey { header: str = "X-API-Key" },
+    /// OpenID Connect discovery at `url`.
+    OpenIdConnect { url: str },
+}
+
+/// What [[document]] needs besides the contract and schemas.
+pub struct Options {
+    pub info: Info = Info {},
+    /// Server URLs, such as `https://api.example.com`.
+    pub servers: Vec<str> = [],
+    /// Security schemes by name, such as `("bearer", SecurityScheme.Bearer {})`.
+    pub security: Vec<(str, SecurityScheme)> = [],
+    /// The rules `plasma.authz.Authorize` enforces. Leave it empty for an API without
+    /// authorization, and every operation is shown as public.
+    pub authorization: Option<plasma.authz.AuthorizationOptions> = .None,
+    /// Schemas that replace the derived ones, by component name, such as
+    /// `("NewTodo", NewTodo.json_schema())` for a type that derives `plasma.validation.Validate`,
+    /// so the document shows its validation rules.
+    pub types: Vec<(str, str)> = [],
+    /// Statuses of error types in `fails` rows besides `plasma.results`' own, by type name as
+    /// the contract spells it, such as `("Gone", 410)`.
+    pub errors: Vec<(str, u16)> = [],
+}
+
+/// Why a document couldn't be built.
+@derive(Eq, Show)
+pub struct DocumentError {
+    pub message: str,
+}
+
+/// The OpenAPI 3.1 document for `contract`, as JSON text. `schemas` are the texts
+/// `{T}.schemas()` returns for the services in the contract; routes without one, such as the
+/// MCP endpoint's, get no schemas. Fails when `options.authorization` names something the
+/// contract doesn't have, or a schema text isn't the deriver's.
+pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options) -> str fails { DocumentError } {
+    let derived: Vec<std.json.Value> = []
+    for text in schemas {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+        let .Ok(v) = parsed else { fail DocumentError { message: "a schemas text isn't valid JSON" } }
+        derived.push(v)
+    }
+    let plan: Option<plasma.authz.Plan> = .None
+    if options.authorization is .Some(a) {
+        let compiled: Result<plasma.authz.Plan, plasma.authz.ConfigError> = try plasma.authz.Plan.compile(contract, a)
+        match compiled {
+            .Ok(p) => plan = .Some(p),
+            .Err(e) => fail DocumentError { message: e.message.clone() },
+        }
+    }
+
+    let out: str = "{\"openapi\":\"3.1.0\",\"info\":{\"title\":${q(options.info.title)},\"version\":${q(options.info.version)}"
+    if !options.info.description.is_empty() { out.push(",\"description\":${q(options.info.description)}") }
+    out.push("}")
+    if !options.servers.is_empty() {
+        out.push(",\"servers\":[")
+        for i in 0..options.servers.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"url\":${q(options.servers[i])}}")
+        }
+        out.push("]")
+    }
+    let tag: str = if contract.summary.is_empty() { contract.name.clone() } else { contract.summary.clone() }
+    out.push(",\"tags\":[{\"name\":${q(tag)}")
+    for d in derived {
+        if field(d, "doc") is .Some(doc) && doc.as_str() is .Some(text) && !text.is_empty() {
+            out.push(",\"description\":${q(plain_doc(text))}")
+            break
+        }
+    }
+    out.push("}],\"paths\":{")
+    let done: Vec<str> = []
+    for ep in contract.endpoints {
+        if done.contains(ep.path) { continue }
+        done.push(ep.path.clone())
+        if done.len() > 1 { out.push(",") }
+        out.push("${q(ep.path)}:{")
+        let first: bool = true
+        for other in contract.endpoints {
+            if other.path != ep.path { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("${q(std.text.ascii_lower_str(http.method_name(other.method)))}:${operation(other, tag, derived, plan, options)}")
+        }
+        out.push("}")
+    }
+    out.push("},\"components\":{\"schemas\":{")
+    let names: Vec<str> = []
+    for t in options.types {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(t.1)
+        let .Ok(v) = parsed else { fail DocumentError { message: "the schema given for ${t.0} isn't valid JSON" } }
+        if names.contains(t.0) { continue }
+        names.push(t.0.clone())
+        out.push("${q(t.0)}:${v.encode()},")
+    }
+    for d in derived {
+        let .Some(comps) = field(d, "components") else { continue }
+        let .Object { keys, values } = comps else { continue }
+        for i in 0..std.buf.len(keys) {
+            let name: str = std.buf.get(keys, i)
+            if names.contains(name) { continue }
+            names.push(name.clone())
+            out.push("${q(name)}:${std.buf.get(values, i).encode()},")
+        }
+    }
+    out.push("\"ProblemDetails\":$PROBLEM,\"HttpValidationProblemDetails\":$VALIDATION_PROBLEM}")
+    if !options.security.is_empty() {
+        out.push(",\"securitySchemes\":{")
+        for i in 0..options.security.len() {
+            if i > 0 { out.push(",") }
+            out.push("${q(options.security[i].0)}:${scheme_json(options.security[i].1)}")
+        }
+        out.push("}")
+    }
+    out.push("}}")
+    out
+}
+
+/// RFC 9457 problem details, as `http.Response.status_problem` writes them.
+priv const PROBLEM: str = "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"}}}"
+
+/// .NET's `HttpValidationProblemDetails`, as `plasma.validation.validation_problem` writes it.
+priv const VALIDATION_PROBLEM: str = "{\"allOf\":[{\"$$ref\":\"#/components/schemas/ProblemDetails\"},{\"type\":\"object\",\"properties\":{\"errors\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},\"required\":[\"errors\"]}]}"
+
+priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Value>, plan: Option<plasma.authz.Plan>, options: Options) -> str {
+    let described: Option<std.json.Value> = .None
+    for d in derived {
+        if field(d, "operations") is .Some(ops) && field(ops, ep.operation) is .Some(op) {
+            described = .Some(op)
+            break
+        }
+    }
+    let out: str = "{\"operationId\":${q(ep.operation)},\"tags\":[${q(tag)}]"
+    if !ep.summary.is_empty() { out.push(",\"summary\":${q(ep.summary)}") }
+    // `http.Api` takes the summary from the doc comment's first line; repeat only a longer doc.
+    if described is .Some(op) && field(op, "doc") is .Some(doc) && doc.as_str() is .Some(text) && !text.is_empty() && text != ep.summary {
+        out.push(",\"description\":${q(plain_doc(text))}")
+    }
+
+    let params: str = ""
+    let body: str = ""
+    for p in ep.params {
+        let schema: str = param_schema(described, p)
+        match p.location {
+            .Path | .Query | .Header | .Cookie => {
+                if !params.is_empty() { params.push(",") }
+                let required: bool = p.required || p.location is .Path
+                params.push("{\"name\":${q(p.wire_name)},\"in\":\"${location(p.location)}\",\"required\":$required,\"schema\":${without_null(schema)}}")
+            },
+            .Body => body = "{\"required\":true,\"content\":{\"application/json\":{\"schema\":$schema}}}",
+            .Form => body = "{\"required\":true,\"content\":{\"application/x-www-form-urlencoded\":{\"schema\":$schema}}}",
+            .RawBody => body = "{\"required\":true,\"content\":{\"application/octet-stream\":{\"schema\":{\"type\":\"string\",\"format\":\"binary\"}}}}",
+        }
+    }
+    if !params.is_empty() { out.push(",\"parameters\":[$params]") }
+    if !body.is_empty() { out.push(",\"requestBody\":$body") }
+
+    let responses: Vec<(u16, str)> = [(ep.status, success(ep, described))]
+    if !body.is_empty() { add_response(mut responses, 400, problem_response(400, "HttpValidationProblemDetails")) }
+    for e in ep.errors {
+        if error_status(e, options) is .Some(status) { add_response(mut responses, status, problem_response(status, "ProblemDetails")) }
+    }
+    let need: plasma.authz.Requirement = match plan {
+        .Some(p) => p.requirement(ep.method, ep.path),
+        .None => .Anonymous,
+    }
+    let scopes: Vec<str> = []
+    let forbids: bool = false
+    if need is .Policies(policies) {
+        for pol in policies {
+            for s in pol.scopes {
+                if !scopes.contains(s) { scopes.push(s.clone()) }
+            }
+            if !pol.scopes.is_empty() || !pol.roles.is_empty() || !pol.claims.is_empty() { forbids = true }
+        }
+    }
+    if !(need is .Anonymous) {
+        add_response(mut responses, 401, problem_response(401, "ProblemDetails"))
+        if forbids { add_response(mut responses, 403, problem_response(403, "ProblemDetails")) }
+    }
+    responses.sort_by(|a: (u16, str), b: (u16, str)| -> std.Ordering { a.0.cmp(b.0) })
+    out.push(",\"responses\":{")
+    for i in 0..responses.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${responses[i].0}\":${responses[i].1}")
+    }
+    out.push("}")
+
+    if need is .Anonymous {
+        if !options.security.is_empty() { out.push(",\"security\":[]") }
+    } else if !options.security.is_empty() {
+        let listed: str = ""
+        for s in scopes {
+            if !listed.is_empty() { listed.push(",") }
+            listed.push(q(s))
+        }
+        out.push(",\"security\":[")
+        for i in 0..options.security.len() {
+            if i > 0 { out.push(",") }
+            out.push("{${q(options.security[i].0)}:[$listed]}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// The success response: JSON for a typed result, text for `str`, nothing for `()`.
+priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>) -> str {
+    let reason: str = q(http.reason(ep.status))
+    let schema: Option<std.json.Value> = match described {
+        .Some(op) => field(op, "result"),
+        .None => .None,
+    }
+    match schema {
+        .None => if ep.status == 204 { "{\"description\":$reason}" } else { "{\"description\":$reason,\"content\":{\"application/json\":{\"schema\":{}}}}" },
+        .Some(v) => {
+            if v.is_null() || ep.status == 204 { return "{\"description\":$reason}" }
+            let text: str = v.encode()
+            let media: str = if text == "{\"type\":\"string\"}" { "text/plain" } else { "application/json" }
+            "{\"description\":$reason,\"content\":{\"$media\":{\"schema\":$text}}}"
+        },
+    }
+}
+
+priv fn problem_response(status: u16, schema: str) -> str {
+    "{\"description\":${q(http.reason(status))},\"content\":{\"application/problem+json\":{\"schema\":{\"$$ref\":\"#/components/schemas/$schema\"}}}}"
+}
+
+priv fn add_response(mut responses: Vec<(u16, str)>, status: u16, json: str) {
+    for r in responses {
+        if r.0 == status { return }
+    }
+    responses.push((status, json.clone()))
+}
+
+/// The status of error type `name`: `plasma.results`' types, then `options.errors`.
+priv fn error_status(name: str, options: Options) -> Option<u16> {
+    for e in options.errors {
+        if e.0 == name { return .Some(e.1) }
+    }
+    match name {
+        "BadRequest" => .Some(400),
+        "Forbidden" => .Some(403),
+        "NotFound" => .Some(404),
+        "Conflict" => .Some(409),
+        _ => .None,
+    }
+}
+
+/// The parameter's derived schema, or one from its type name when the service has none.
+priv fn param_schema(described: Option<std.json.Value>, p: http.ParamContract) -> str {
+    if described is .Some(op) && field(op, "params") is .Some(ps) && field(ps, p.name) is .Some(s) { return s.encode() }
+    let t: str = p.type_name.clone()
+    if t.starts_with("Option<") && t.ends_with(">") { t = t[7..t.len() - 1].clone() }
+    if t.starts_with("Vec<") && t.ends_with(">") {
+        return "{\"type\":\"array\",\"items\":${scalar_named(t[4..t.len() - 1])}}"
+    }
+    scalar_named(t)
+}
+
+priv fn scalar_named(t: str) -> str {
+    match t {
+        "u8" | "u16" | "u32" | "u64" => "{\"type\":\"integer\",\"minimum\":0}",
+        "i8" | "i16" | "i32" | "i64" => "{\"type\":\"integer\"}",
+        "f32" | "f64" => "{\"type\":\"number\"}",
+        "bool" => "{\"type\":\"boolean\"}",
+        "str" => "{\"type\":\"string\"}",
+        _ => "{}",
+    }
+}
+
+/// `schema` without its `null` alternative: an absent parameter is how `Option` is sent.
+priv fn without_null(schema: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(schema)
+    let .Ok(v) = parsed else { return schema.clone() }
+    if field(v, "anyOf") is .Some(any) && any.len() == 2 && (try any.at(1)).ok() is .Some(second) && second.encode() == "{\"type\":\"null\"}" {
+        if (try any.at(0)).ok() is .Some(first) { return first.encode() }
+    }
+    schema.clone()
+}
+
+priv fn location(l: http.ParamIn) -> str {
+    match l {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+        _ => "query",
+    }
+}
+
+priv fn scheme_json(s: SecurityScheme) -> str {
+    match s {
+        .Bearer { format } => "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":${q(format)}}",
+        .ApiKey { header } => "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":${q(header)}}",
+        .OpenIdConnect { url } => "{\"type\":\"openIdConnect\",\"openIdConnectUrl\":${q(url)}}",
+    }
+}
+
+/// A Blood doc comment for readers of the document: `[[name]]` links become `` `name` ``.
+priv fn plain_doc(text: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    // `[[` and `]]` are ASCII, so cutting around them never splits a UTF-8 scalar.
+    while i + 1 < text.len() {
+        let b: u8 = text.byte(i)
+        if (b == '[' || b == ']') && text.byte(i + 1) == b {
+            out.push(text[start..i])
+            out.push("`")
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[start..])
+    out
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try v.get(key)).ok()
+}
+
+// ── Serving ─────────────────────────────────────────────────────────────────────────────────
+
+/// Where [[Serve]] answers the document.
+pub struct ServeOptions {
+    /// .NET's `MapOpenApi()` default.
+    pub path: str = "/openapi/v1.json",
+    /// The route id of the document. It only has to differ from every other route's.
+    pub route_id: u32 = 0xFFFF_0000,
+}
+
+/// `MapOpenApi()`: answers `GET options.path` with `document` and passes every other request
+/// to the exchange below. Provide it outside `plasma.authz.Authorize` for a public document, as
+/// .NET's is by default, or inside it to require a signed-in caller.
+pub layer Serve(document: str, options: ServeOptions): http.Exchange needs { http.Exchange } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, options.path, options.route_id)?
+        http.Exchange.routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id == options.route_id { http.ExchangeHeadVerdict.Proceed } else { http.Exchange.check_head(meta, req) }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == options.route_id {
+            http.Outcome.Reply(http.Response.text(200, document.clone()).with_header("Content-Type", "application/json"))
+        } else {
+            http.Exchange.handle(meta, mut req, body)
+        }
+    }
+    ..
+}

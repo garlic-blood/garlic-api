@@ -1,0 +1,197 @@
+/// `@derive(plasma.openapi.Schemas)`: JSON Schemas for a `@derive(http.Api)` service, worked out
+/// at compile time from its operations' types and doc comments.
+///
+/// `http.Api` describes routes and parameter locations but not the shape of the types they carry.
+/// This deriver walks every type an operation takes or returns and writes its JSON Schema (2020-12,
+/// as OpenAPI 3.1 uses), matching what `std.Json` reads and writes: unit enum variants are
+/// strings, other variants are `{"Variant": {...}}`, and `Option` fields are `null` when empty.
+/// A field with a default isn't required.
+///
+/// A deriver only sees doc comments and attributes on the type it's attached to, so the types
+/// an operation refers to get no descriptions, and a field renamed with `@std.Json(rename: ...)`
+/// keeps its Blood name in the schema.
+namespace plasma.openapi
+
+/// Derive it next to `http.Api` to emit `fn {T}.schemas() -> str`, which [[document]] takes.
+/// The text is JSON:
+///
+///     {"doc": "...", "components": {"Todo": {...}},
+///      "operations": {"get": {"doc": "...", "params": {"id": {...}}, "result": {...}}}}
+///
+/// `result` is `null` for an operation that answers with no content.
+@deriver(plasma.openapi.derive_schemas, outputs: ["fn {T}.schemas"])
+pub trait Schemas {}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// Types are nested no deeper than this; deeper means a cycle through generic arguments.
+priv const MAX_DEPTH: u32 = 32
+
+@budget(max_steps: 8000000)
+pub fn derive_schemas(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let text: str = describe(s)?
+        let b: std.meta.Builder = std.meta.builder(s)
+        let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
+        let ret: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+        let body: std.meta.Expr = quote { $text }
+        let items: Vec<std.meta.Item> = [
+            std.meta.Item.Fn { name: "${info.name}.schemas", params: [], return_type: ret, needs: [], overflow: std.meta.OverflowMode.Default, body },
+        ]
+        std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// The named types already written to `components`, by name and full path.
+priv struct Components {
+    names: Vec<(str, str)> = [],
+    json: str = "",
+}
+
+priv fn describe(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let std.meta.DefShape.Service { ops, doc, .. } = std.meta.def_info(s, s.target).shape else {
+        fail refuse("", "derive plasma.openapi.Schemas on a service that also derives http.Api")
+    }
+    let comps: Components = Components {}
+    let operations: str = ""
+    for op in ops {
+        let params: str = ""
+        for p in op.sig.params {
+            if !params.is_empty() { params.push(",") }
+            params.push("${q(p.name)}:${schema_of(s, p.ty, mut comps, p.name, 0)?}")
+        }
+        let result: str = result_of(s, op.sig.return_type, mut comps, op.sig.name)?
+        if !operations.is_empty() { operations.push(",") }
+        operations.push("${q(op.sig.name)}:{\"doc\":${q(op.doc.trim())},\"params\":{$params},\"result\":$result}")
+    }
+    "{\"doc\":${q(doc.trim())},\"components\":{${comps.json}},\"operations\":{$operations}}"
+}
+
+/// The schema of what an operation answers with: `T` for `http.With<T>`, `null` for `()`.
+priv fn result_of(s: std.meta.Schema, t: std.meta.Ty, mut comps: Components, at: str) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, t) {
+        .Unit => "null",
+        .Named { def, args } => {
+            let i: std.meta.DefInfo = std.meta.def_info(s, def)
+            if i.path == "http.With" && args.len() == 1 { result_of(s, args[0], mut comps, at)? } else { schema_of(s, t, mut comps, at, 0)? }
+        },
+        _ => schema_of(s, t, mut comps, at, 0)?,
+    }
+}
+
+/// The JSON Schema of `t`. A struct or enum of the app's own becomes a `$ref` to its entry in
+/// `comps`, written the first time it's seen.
+priv fn schema_of(s: std.meta.Schema, t: std.meta.Ty, mut comps: Components, at: str, depth: u32) -> str fails { std.meta.Refused } {
+    if depth > MAX_DEPTH { fail refuse(at, "the type nests deeper than $MAX_DEPTH levels") }
+    match std.meta.ty_node(s, t) {
+        .Unit => "{\"type\":\"null\"}",
+        .Bool => "{\"type\":\"boolean\"}",
+        .Str | .Text { .. } => "{\"type\":\"string\"}",
+        .Scalar { kind } => scalar(kind),
+        .Slice { elem } | .Buf { elem } | .View { elem } => {
+            if std.meta.ty_node(s, elem) is .Scalar { kind: .U8 } { return "{\"type\":\"string\"}" }
+            "{\"type\":\"array\",\"items\":${schema_of(s, elem, mut comps, at, depth + 1)?}}"
+        },
+        .Array { len, elem } => "{\"type\":\"array\",\"items\":${schema_of(s, elem, mut comps, at, depth + 1)?},\"minItems\":$len,\"maxItems\":$len}",
+        .Tuple { items } => {
+            let parts: str = ""
+            for x in items {
+                if !parts.is_empty() { parts.push(",") }
+                parts.push(schema_of(s, x, mut comps, at, depth + 1)?)
+            }
+            "{\"type\":\"array\",\"prefixItems\":[$parts],\"minItems\":${items.len()},\"maxItems\":${items.len()}}"
+        },
+        .Named { def, args } => named(s, def, args, mut comps, at, depth)?,
+        _ => "{}",
+    }
+}
+
+priv fn scalar(k: std.meta.Scalar) -> str {
+    match k {
+        .Bool => "{\"type\":\"boolean\"}",
+        .U8 | .U16 | .U32 => "{\"type\":\"integer\",\"format\":\"int64\",\"minimum\":0}",
+        .U64 => "{\"type\":\"integer\",\"minimum\":0}",
+        .I8 | .I16 | .I32 => "{\"type\":\"integer\",\"format\":\"int32\"}",
+        .I64 => "{\"type\":\"integer\",\"format\":\"int64\"}",
+        .F16 | .F32 => "{\"type\":\"number\",\"format\":\"float\"}",
+        .F64 => "{\"type\":\"number\",\"format\":\"double\"}",
+    }
+}
+
+priv fn named(s: std.meta.Schema, def: std.meta.Def, args: Vec<std.meta.Ty>, mut comps: Components, at: str, depth: u32) -> str fails { std.meta.Refused } {
+    let i: std.meta.DefInfo = std.meta.def_info(s, def)
+    let p: str = i.path.clone()
+    if (p == "std.Vec" || p == "std.collections.VecDeque") && args.len() == 1 {
+        return "{\"type\":\"array\",\"items\":${schema_of(s, args[0], mut comps, at, depth + 1)?}}"
+    }
+    if p == "std.Option" && args.len() == 1 {
+        return "{\"anyOf\":[${schema_of(s, args[0], mut comps, at, depth + 1)?},{\"type\":\"null\"}]}"
+    }
+    if p == "std.str" || p == "std.String" { return "{\"type\":\"string\"}" }
+    if p == "http.With" && args.len() == 1 { return schema_of(s, args[0], mut comps, at, depth + 1)? }
+    // Other library types (`std.json.Value`, `http.Response`, ...) say nothing about their shape.
+    if p.starts_with("std.") || p.starts_with("http.") || !args.is_empty() { return "{}" }
+    let name: str = i.name.clone()
+    for n in comps.names {
+        if n.0 == name {
+            if n.1 != p { fail refuse(at, "`${n.1}` and `$p` would both be the schema `$name`; rename one") }
+            return reference(name)
+        }
+    }
+    comps.names.push((name.clone(), p.clone()))
+    let body: str = match i.shape {
+        .Struct { fields, .. } => object_of(s, fields, mut comps, name, depth)?,
+        .Enum { variants, .. } => enum_of(s, variants, mut comps, name, depth)?,
+        .Refined { refined } => schema_of(s, refined.base, mut comps, name, depth + 1)?,
+        _ => "{}",
+    }
+    if !comps.json.is_empty() { comps.json.push(",") }
+    comps.json.push("${q(name)}:$body")
+    reference(name)
+}
+
+priv fn reference(name: str) -> str { "{\"$$ref\":${q("#/components/schemas/$name")}}" }
+
+priv fn object_of(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut comps: Components, at: str, depth: u32) -> str fails { std.meta.Refused } {
+    let props: str = ""
+    let required: str = ""
+    for f in fields {
+        if f.private { continue }
+        let key: str = f.name.clone()
+        let schema: str = schema_of(s, f.ty, mut comps, "$at.${f.name}", depth + 1)?
+        if !props.is_empty() { props.push(",") }
+        props.push("${q(key)}:$schema")
+        if f.default is .Required {
+            if !required.is_empty() { required.push(",") }
+            required.push(q(key))
+        }
+    }
+    let out: str = "{\"type\":\"object\",\"properties\":{$props}"
+    if !required.is_empty() { out.push(",\"required\":[$required]") }
+    out.push("}")
+    out
+}
+
+priv fn enum_of(s: std.meta.Schema, variants: Vec<std.meta.Variant>, mut comps: Components, at: str, depth: u32) -> str fails { std.meta.Refused } {
+    let units: str = ""
+    let others: str = ""
+    for v in variants {
+        if v.private { continue }
+        if v.fields.is_empty() {
+            if !units.is_empty() { units.push(",") }
+            units.push(q(v.name))
+        } else {
+            let inner: str = object_of(s, v.fields, mut comps, "$at.${v.name}", depth)?
+            if !others.is_empty() { others.push(",") }
+            others.push("{\"type\":\"object\",\"properties\":{${q(v.name)}:$inner},\"required\":[${q(v.name)}],\"additionalProperties\":false}")
+        }
+    }
+    if others.is_empty() { return "{\"type\":\"string\",\"enum\":[$units]}" }
+    let all: str = others.clone()
+    if !units.is_empty() { all = "{\"type\":\"string\",\"enum\":[$units]},$others" }
+    "{\"oneOf\":[$all]}"
+}
+
+priv fn q(text: str) -> str { std.json.encode(text) }

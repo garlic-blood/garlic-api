@@ -1,0 +1,162 @@
+namespace plasma.openapi
+
+@derive(std.Json)
+pub struct Note {
+    pub id: u64,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct NewNote {
+    pub text: str = "",
+}
+
+/// Gone for good.
+@derive(Copy, Eq, Show)
+pub struct Gone {}
+
+impl http.Status for Gone {
+    fn status(_e: Self) -> u16 { 410 }
+}
+
+@derive(http.Api, Schemas)
+@http.api(prefix: "/notes", summary: "Notes")
+pub service NoteApi {
+    @http.get(path: "/ping", public: true)
+    fn ping() -> str
+
+    /// Notes matching `q`.
+    ///
+    /// Searches note text, accents included: [[Note]] « café ».
+    @http.get(path: "/")
+    @http.query_params(q)
+    fn search(q: Option<str>) -> Vec<Note>
+
+    @http.get(path: "/{id}")
+    fn get(id: u64) -> Note fails { plasma.results.NotFound, Gone }
+
+    @http.post(path: "/", status: 201)
+    fn create(input: NewNote) -> Note
+
+    @http.delete(path: "/admin/{id}")
+    fn purge(id: u64) -> ()
+}
+
+priv fn rules() -> plasma.authz.AuthorizationOptions {
+    plasma.authz.AuthorizationOptions {
+        policies: [
+            plasma.authz.Policy.named("write").require_scope(["notes:write", "notes:read"]),
+            plasma.authz.Policy.named("admin").require_role(["admin"]),
+        ],
+        rules: [plasma.authz.require_operation("create", "write"), plasma.authz.require_group("/notes/admin", "admin")],
+    }
+}
+
+priv fn doc_of(options: Options) -> std.json.Value fails { DocumentError, std.json.Bad } {
+    std.json.Value.parse(document(NoteApi.contract(), [NoteApi.schemas()], options)?)?
+}
+
+priv fn op(doc: std.json.Value, path: str, method: str) -> std.json.Value fails { std.NotFound } {
+    doc.get("paths")?.get(path)?.get(method)?
+}
+
+priv fn statuses(o: std.json.Value) -> Vec<str> fails { std.NotFound } {
+    let .Object { keys, .. } = o.get("responses")? else { return [] }
+    [std.buf.get(keys, i).clone() for i in 0..std.buf.len(keys)]
+}
+
+test "security and 401 and 403 follow the authorization rules" {
+    let d: std.json.Value = doc_of(Options { security: [("bearer", SecurityScheme.Bearer {}), ("key", SecurityScheme.ApiKey {})], authorization: .Some(rules()) })?
+    let ping: std.json.Value = op(d, "/notes/ping", "get")?
+    assert ping.get("security")?.encode() == "[]"
+    assert statuses(ping)? == ["200"]
+
+    // The fallback only requires a signed-in caller: 401, never 403.
+    let search: std.json.Value = op(d, "/notes", "get")?
+    assert search.get("security")?.encode() == r##"[{"bearer":[]},{"key":[]}]"##
+    assert statuses(search)? == ["200", "401"]
+
+    // A scope policy lists its scopes and can answer 403; a role policy can answer 403 too.
+    let create: std.json.Value = op(d, "/notes", "post")?
+    assert create.get("security")?.encode() == r##"[{"bearer":["notes:write","notes:read"]},{"key":["notes:write","notes:read"]}]"##
+    assert statuses(create)? == ["201", "400", "401", "403"]
+    assert statuses(op(d, "/notes/admin/{id}", "delete")?)? == ["204", "401", "403"]
+
+    assert d.get("components")?.get("securitySchemes")?.encode() == r##"{"bearer":{"type":"http","scheme":"bearer","bearerFormat":"JWT"},"key":{"type":"apiKey","in":"header","name":"X-API-Key"}}"##
+}
+
+test "without authorization every operation is public" {
+    let d: std.json.Value = doc_of(Options {})?
+    assert statuses(op(d, "/notes", "post")?)? == ["201", "400"]
+    assert (try op(d, "/notes", "post")?.get("security")).is_err()
+}
+
+test "a rule naming a missing operation is an error, as Authorize refuses to start" {
+    let bad: plasma.authz.AuthorizationOptions = plasma.authz.AuthorizationOptions {
+        policies: [plasma.authz.Policy.named("p")],
+        rules: [plasma.authz.require_operation("nope", "p")],
+    }
+    let built: Result<str, DocumentError> = try document(NoteApi.contract(), [NoteApi.schemas()], Options { authorization: .Some(bad) })
+    assert built is .Err(e) && e.message.contains("nope")
+}
+
+test "error types in fails rows become problem responses with their status" {
+    let get: std.json.Value = op(doc_of(Options { errors: [("Gone", 410)] })?, "/notes/{id}", "get")?
+    assert statuses(get)? == ["200", "404", "410"]
+    assert get.get("responses")?.get("404")?.get("content")?.encode() == r##"{"application/problem+json":{"schema":{"$ref":"#/components/schemas/ProblemDetails"}}}"##
+    // An error type with no known status is left out rather than guessed.
+    assert statuses(op(doc_of(Options {})?, "/notes/{id}", "get")?)? == ["200", "404"]
+}
+
+test "parameters, bodies and results carry their schemas" {
+    let d: std.json.Value = doc_of(Options {})?
+    let get: std.json.Value = op(d, "/notes/{id}", "get")?
+    assert get.get("parameters")?.encode() == r##"[{"name":"id","in":"path","required":true,"schema":{"type":"integer","minimum":0}}]"##
+    assert get.get("responses")?.get("200")?.get("content")?.encode() == r##"{"application/json":{"schema":{"$ref":"#/components/schemas/Note"}}}"##
+
+    // An optional query parameter is not required and its schema has no null.
+    let search: std.json.Value = op(d, "/notes", "get")?
+    assert search.get("parameters")?.encode() == r##"[{"name":"q","in":"query","required":false,"schema":{"type":"string"}}]"##
+    assert search.get("summary")?.as_str() == .Some("Notes matching `q`.")
+    assert search.get("description")?.as_str() == .Some("Notes matching `q`.\n\nSearches note text, accents included: `Note` « café ».")
+
+    let create: std.json.Value = op(d, "/notes", "post")?
+    assert create.get("requestBody")?.encode() == r##"{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/NewNote"}}}}"##
+    assert create.get("responses")?.get("400")?.get("content")?.encode() == r##"{"application/problem+json":{"schema":{"$ref":"#/components/schemas/HttpValidationProblemDetails"}}}"##
+
+    // `str` is text, `()` is no content.
+    assert op(d, "/notes/ping", "get")?.get("responses")?.get("200")?.get("content")?.encode() == r##"{"text/plain":{"schema":{"type":"string"}}}"##
+    assert op(d, "/notes/admin/{id}", "delete")?.get("responses")?.get("204")?.encode() == r##"{"description":"No Content"}"##
+
+    let schemas: std.json.Value = d.get("components")?.get("schemas")?
+    assert schemas.get("Note")?.encode() == r##"{"type":"object","properties":{"id":{"type":"integer","minimum":0},"text":{"type":"string"}},"required":["id","text"]}"##
+    assert schemas.get("NewNote")?.encode() == r##"{"type":"object","properties":{"text":{"type":"string"}}}"##
+}
+
+priv layer NotesLive: NoteApi {
+    fn ping() -> str { "pong" }
+    fn search(_q: Option<str>) -> Vec<Note> { [] }
+    fn get(id: u64) -> Note fails { plasma.results.NotFound, Gone } { Note { id, text: "" } }
+    fn create(input: NewNote) -> Note { Note { id: 1, text: input.text.clone() } }
+    fn purge(_id: u64) -> () { () }
+}
+
+test "Serve answers the document and passes other requests on" {
+    let text: str = document(NoteApi.contract(), [NoteApi.schemas()], Options { authorization: .Some(rules()) })?
+    provide {
+        std.sys.Clock.Fixed, plasma.auth.Authenticator.None, plasma.authz.Caller.Slot,
+        NotesLive, NoteApi.App, http.Exchange.FromApp,
+        plasma.authz.Authorize(NoteApi.contract(), rules()),
+        Serve(text, ServeOptions {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res = srv.get("/openapi/v1.json")
+        assert res.status == 200
+        assert res.content_type() == .Some("application/json")
+        assert res.body_text()? == text
+        // Outside Authorize, the document is public while the API still isn't.
+        assert srv.get("/notes").status == 401
+        assert srv.get("/notes/ping").body_text()? == "pong"
+        assert srv.call(http.TestReq.post("/openapi/v1.json")).status == 405
+    }
+}
