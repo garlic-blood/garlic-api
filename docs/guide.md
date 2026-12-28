@@ -319,7 +319,7 @@ plasma.harden.CorsOptions {
 
 ### Request logs and traces
 
-`plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. Metrics aren't recorded yet.
+`plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. `log.Stderr` prints a span's start and end as lines of their own, so with it set `spans: false` for one line per request, as the to-do example does; the line still carries the caller's trace id. Metrics aren't recorded yet.
 
 ### Health checks
 
@@ -440,23 +440,28 @@ Layers wrap from left to right, so the last one in the list sees each request fi
 provide {
     TodoStore.Memory, plasma.validation.Messages.English,
     plasma.auth.Authenticator.JwtBearer(move key, bearer), plasma.authz.Caller.Slot,
-    TodosApp, http.Exchange.FromApp,
+    std.Log.Null, log.Stderr(log.Stderr.Config {}),
+    TodoChecks, TodosApp, http.Exchange.FromApp,
+    plasma.compress.RequestDecompression(decompression),
     plasma.authz.Authorize(contract, rules),
     plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
+    plasma.compress.ResponseCompression(compression),
     plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy),
     plasma.harden.RequestTimeouts(contract, timeouts),
     plasma.harden.RateLimitStore.Memory(limits), plasma.harden.RateLimit(contract, limits),
-    plasma.harden.Cors(origins),
+    plasma.harden.CorsPolicies(contract, origins),
     plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions {}),
+    plasma.health.Health(plasma.health.HealthOptions {}),
     plasma.harden.AllowedHosts(hosts),
     plasma.harden.SecurityHeaders(headers),
+    plasma.observe.RequestLog(request_log),
     http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
 } {
     http.serve_exchange(8080)?
 }
 ```
 
-`Serve` sits outside `Authorize`, so the document is public, as .NET's is; move it inside to require a signed-in caller. `AllowedHosts` sees each request first, so only allowed hosts are redirected to, and `RateLimit` sits inside `Cors`, so browsers can read a `429`. In tests, use the same list without the last four layers and call `http.TestServer.new()?.call(...)`; [`examples/todo_api/api_tests.blood`](../examples/todo_api/api_tests.blood) shows each case.
+`Serve` sits outside `Authorize`, so the document is public, as .NET's is; move it inside to require a signed-in caller. `AllowedHosts` sees each request first, so only allowed hosts are redirected to, and `RateLimit` sits inside `CorsPolicies`, so browsers can read a `429` and, since the policy exposes it, its `Retry-After`. `ResponseCompression` sits outside `Serve` and the caches, so the document and cached answers go out compressed. `Health` sits outside the redirect, the rate limits and `Authorize`, so a probe needs no token, isn't counted and isn't redirected, but inside `AllowedHosts`. `RequestLog` comes last and logs every answer, refusals and probes included. The to-do example's readiness check, `TodoChecks`, reports `Degraded` once its store is full. In tests, use the same list without the last four layers and call `http.TestServer.new()?.call(...)`; [`examples/todo_api/api_tests.blood`](../examples/todo_api/api_tests.blood) shows each case.
 
 ## OpenAPI
 

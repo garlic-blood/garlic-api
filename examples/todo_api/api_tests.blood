@@ -28,7 +28,7 @@ test "public endpoints answer anonymous callers, everything else needs a token" 
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let health = srv.get("/api/health")
@@ -243,7 +243,7 @@ test "every answer carries security headers, and CORS covers refusals" {
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.Cors(cors()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         for res in [srv.get("/api/health"), srv.get("/api/todos"), srv.get("/api/nope")] {
@@ -320,7 +320,7 @@ test "the served stack: hosts, per-client and per-caller rate limits behind the 
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
         plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
-        plasma.harden.Cors(cors()),
+        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
         plasma.harden.AllowedHosts(allowed_hosts()),
         plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
     } {
@@ -367,7 +367,7 @@ test "with --https-redirect, requests the proxy got over plain http are sent to 
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
         plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
         plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
-        plasma.harden.Cors(cors()),
+        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
         plasma.harden.HttpsRedirection(redirect),
         plasma.harden.AllowedHosts(allowed_hosts()),
         plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
@@ -489,5 +489,88 @@ test "each caller's list is cached until they write, and a current copy gets 304
 
         // Endpoints without a rule keep SecurityHeaders' default.
         assert srv.call(http.TestReq.get("/api/health")).header("Cache-Control") == .Some("no-store")
+    }
+}
+
+/// The messages of the log lines (not spans) `buf` holds.
+priv fn log_lines(buf: log.Ring.Buffer) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in buf.snapshot() {
+        if r.kind is .Event { out.push(r.msg.clone()) }
+    }
+    out
+}
+
+// The same layers, in the same order, as `serve_shard`, with the log kept in memory.
+test "the served stack: request logs, health probes, compression and readable CORS headers" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let contract: http.ApiContract = Todos.Http.contract()
+    let buf: log.Ring.Buffer = log.Ring.Buffer.new(1024)
+    defer buf.close()
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        std.Log.Null, log.Ring(buf),
+        plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
+        plasma.compress.RequestDecompression(decompression()),
+        plasma.cache.OutputCache(contract, output_cache()),
+        plasma.authz.Authorize(contract, authorization()),
+        plasma.cache.ResponseCache(contract, response_caching()),
+        plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
+        plasma.openapi.Serve(openapi()?, plasma.openapi.ServeOptions {}),
+        plasma.compress.ResponseCompression(compression()),
+        plasma.harden.RequestTimeouts(contract, timeouts()),
+        plasma.harden.RateLimit(contract, rate_limits()),
+        plasma.harden.CorsPolicies(contract, cors_policies()),
+        plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions { enabled: true }),
+        plasma.health.Health(plasma.health.HealthOptions {}),
+        plasma.harden.AllowedHosts(allowed_hosts()),
+        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        plasma.observe.RequestLog(request_log()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        // A probe from this host needs no token and isn't redirected, but must name the host.
+        let ready = srv.call(http.TestReq.get("/health/ready").host("127.0.0.1:8080"))
+        assert ready.status == 200 && ready.body_text()? == "{\"status\":\"Healthy\"}"
+        assert srv.call(http.TestReq.get("/health/live").host("localhost")).status == 200
+        assert srv.call(http.TestReq.get("/health/live").host("attacker.example")).status == 400
+
+        // Requests the proxy got over https, from the page's origin.
+        let ada: str = token("ada", [], ["todos:write"])?
+        let origin: str = "http://localhost:5173"
+        let created = srv.call(proxied(http.TestReq.post("/api/todos"), "198.51.100.9").header("X-Forwarded-Proto", "https").header("Origin", origin).bearer(ada).body_json("{\"title\":\"first\"}"))
+        assert created.status == 201 && created.header("Location") == .Some("/api/todos/1")
+        // The page can read Location: CORS exposes it.
+        assert created.header("Access-Control-Expose-Headers") == .Some("Retry-After, Location, ETag")
+        // A gzipped body is decoded before validation.
+        let title: str = "a to-do with a title long enough that the list goes past one KiB"
+        for i in 0u64..15 {
+            let packed: Vec<u8> = std.compress.gzip.compress(std.bytes.of_str("{\"title\":\"$title $i\"}"))
+            let res = srv.call(proxied(http.TestReq.post("/api/todos"), "198.51.100.9").header("X-Forwarded-Proto", "https").header("Content-Encoding", "gzip").header("Content-Type", "application/json").bearer(ada).body_bytes(packed))
+            assert res.status == 201
+        }
+        // The list, from the output cache, goes out gzipped with a weak ETag that revalidates.
+        let plain = srv.call(proxied(http.TestReq.get("/api/todos"), "198.51.100.9").header("X-Forwarded-Proto", "https").bearer(ada))
+        let zipped = srv.call(proxied(http.TestReq.get("/api/todos"), "198.51.100.9").header("X-Forwarded-Proto", "https").header("Accept-Encoding", "gzip").bearer(ada))
+        assert plain.header("Content-Encoding") is .None && plain.body.len() > 1024
+        assert zipped.header("Content-Encoding") == .Some("gzip") && zipped.body.len() < plain.body.len() / 2
+        assert zipped.header("Vary") is .Some(_)
+        assert std.text.from_utf8(http.decode_content("gzip", zipped.body, 1_000_000)?)? == plain.body_text()?
+        let tag: str = (zipped.header("ETag") ?? "").to_owned()
+        assert tag.starts_with("W/\"")
+        let again = srv.call(proxied(http.TestReq.get("/api/todos"), "198.51.100.9").header("X-Forwarded-Proto", "https").header("Accept-Encoding", "gzip").header("If-None-Match", tag).bearer(ada))
+        assert again.status == 304 && again.header("ETag") == .Some(tag)
+
+        // One line per request, refusals and probes included, without the token or query.
+        let lines: Vec<str> = log_lines(buf)
+        assert lines.len() == 22
+        assert lines[0] == "GET /health/ready 200 in 0.000 ms"
+        assert lines[2] == "GET /health/live 400 in 0.000 ms"
+        assert lines[3] == "POST /api/todos 201 in 0.000 ms"
+        assert lines[21] == "GET /api/todos 304 in 0.000 ms"
     }
 }

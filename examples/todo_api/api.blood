@@ -143,6 +143,16 @@ pub fn response_caching() -> Vec<plasma.cache.ResponseCacheRule> {
 /// The HybridCache behind the output cache: 64 MiB in memory.
 pub fn hybrid_cache() -> plasma.cache.HybridCacheOptions { plasma.cache.HybridCacheOptions {} }
 
+/// Readiness: degraded once the store is full, since creating to-dos then fails with `409`
+/// while reads still work. Degraded still answers `200`, so a load balancer keeps sending
+/// traffic.
+pub layer TodoChecks: plasma.health.HealthChecks needs { TodoStore } {
+    fn check() -> Vec<plasma.health.CheckResult> {
+        if TodoStore.count() >= MAX_TODOS { return [plasma.health.degraded("store", "full: new to-dos are refused")] }
+        [plasma.health.healthy("store")]
+    }
+}
+
 /// Every request has 10 seconds, and a health check 1.
 pub fn timeouts() -> plasma.harden.TimeoutOptions {
     plasma.harden.TimeoutOptions { default_ms: 10_000, rules: [plasma.harden.timeout("health", 1_000)] }

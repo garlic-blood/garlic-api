@@ -160,3 +160,23 @@ test "durations print as milliseconds with three decimals" {
     assert duration_text(42_000) == "0.042 ms"
     assert duration_text(12_345_678) == "12.345 ms"
 }
+
+test "without spans, each request writes one line on the caller's trace, with its headers" {
+    let options: RequestLogOptions = RequestLogOptions { request_headers: ["User-Agent"], spans: false }
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, CaptureLog,
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RefuseBlocked, RequestLog(options),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        // A refusal from the head, without a trace. First, since the simulated clock only moves on.
+        assert logged(srv, http.TestReq.get("/blocked")) == [
+            "line info plasma.http trace=- \"GET /blocked 401 in 0.000 ms\" http.request.method=GET url.path=/blocked http.response.status_code=401 duration_us=0 http.route=/blocked",
+        ]
+        let req: http.TestReq = http.TestReq.get("/items/7")
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .header("User-Agent", "curl/8.11")
+        assert logged(srv, req) == [
+            "line info plasma.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
+        ]
+    }
+}

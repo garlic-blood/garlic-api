@@ -13,8 +13,13 @@ pub struct RequestLogOptions {
     pub level: std.log.Level = .Info,
     /// Request headers recorded as `http.request.header.<lowercase name>`, such as
     /// `User-Agent`. None by default, since headers can carry credentials: `Authorization`,
-    /// `Cookie` and `X-API-Key` are never recorded, even when listed.
+    /// `Cookie` and `X-API-Key` are never recorded, even when listed. They go on the span, or
+    /// on the line when `spans` is off.
     pub request_headers: Vec<str> = [],
+    /// Open a span per request. Turn it off when nothing collects traces, such as with
+    /// `log.Stderr`, which prints a span's start and end as lines of their own: each request then
+    /// writes one line, which still carries the caller's `traceparent` trace.
+    pub spans: bool = true,
 }
 
 /// Request headers [[RequestLog]] never records.
@@ -33,7 +38,7 @@ pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exc
         match http.Exchange.check_head(meta, req) {
             .Reply(res) => {
                 // Refused from its head: `handle` never runs, so log it here.
-                let span: std.log.Span = open_span(options, meta, req)
+                let span: Option<std.log.Span> = open_span(options, meta, req)
                 finish(options, move span, meta, req, res.status)
                 http.ExchangeHeadVerdict.Reply(res)
             },
@@ -42,7 +47,7 @@ pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exc
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let span: std.log.Span = open_span(options, meta, req)
+        let span: Option<std.log.Span> = open_span(options, meta, req)
         let outcome: http.Outcome = http.Exchange.handle(meta, mut req, body)
         finish(options, move span, meta, req, outcome_status(outcome))
         outcome
@@ -101,7 +106,9 @@ priv fn route_of(req: http.Request) -> str {
     }
 }
 
-priv fn open_span(options: RequestLogOptions, meta: http.RequestMeta, req: http.Request) -> std.log.Span needs { std.Log } {
+/// The request's span, or `.None` when `options.spans` is off.
+priv fn open_span(options: RequestLogOptions, meta: http.RequestMeta, req: http.Request) -> Option<std.log.Span> needs { std.Log } {
+    if !options.spans { return .None }
     let method: str = method_name(req.method())
     let route: str = route_of(req)
     let path: str = std.text.from_utf8_lossy(req.path())
@@ -117,16 +124,16 @@ priv fn open_span(options: RequestLogOptions, meta: http.RequestMeta, req: http.
     ]
     if !route.is_empty() { fields.push(std.log.Field.Str("http.route", route)) }
     for kv in recorded { fields.push(std.log.Field.Str(kv.0, kv.1)) }
-    std.Log.span_at(options.level, options.target, meta.trace, name, fields)
+    .Some(std.Log.span_at(options.level, options.target, meta.trace, name, fields))
 }
 
-/// Ends `span` with the answer's status and writes the request's line.
-priv fn finish(options: RequestLogOptions, move span: std.log.Span, meta: http.RequestMeta, req: http.Request, status: u16) needs { std.Log, std.sys.Clock } {
+/// Ends `span`, if any, with the answer's status and writes the request's line.
+priv fn finish(options: RequestLogOptions, move span: Option<std.log.Span>, meta: http.RequestMeta, req: http.Request, status: u16) needs { std.Log, std.sys.Clock } {
     let failed: bool = status == 0 || status >= 500
     let level: std.log.Level = if failed { .Error } else { options.level }
-    let ctx: Option<std.log.SpanContext> = match span.context() {
-        .Some(c) => .Some(c),
-        .None => meta.trace,
+    let ctx: Option<std.log.SpanContext> = meta.trace
+    if span is .Some(s) {
+        if s.context() is .Some(c) { ctx = .Some(c) }
     }
     let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns)
     let status_text: str = if status == 0 { "aborted" } else { "$status" }
@@ -140,9 +147,20 @@ priv fn finish(options: RequestLogOptions, move span: std.log.Span, meta: http.R
     ]
     let route: str = route_of(req)
     if !route.is_empty() { fields.push(std.log.Field.Str("http.route", route)) }
+    // Without a span, the line carries the recorded headers.
+    let recorded: Vec<(str, str)> = []
+    if span is .None {
+        for h in recorded_headers(options.request_headers) {
+            if req.header(h) is .Some(v) { recorded.push(("http.request.header.$h", v)) }
+        }
+    }
+    for kv in recorded { fields.push(std.log.Field.Str(kv.0, kv.1)) }
     std.Log.log(level, options.target, "$method $path $status_text in ${duration_text(elapsed_ns)}", fields, ctx)
     let span_fields: Vec<std.log.Field> = [std.log.Field.Uint("http.response.status_code", status.to_u64())]
-    span.end_with(if failed { .Error } else { .Unset }, span_fields)
+    match move span {
+        .Some(s) => s.end_with(if failed { .Error } else { .Unset }, span_fields),
+        .None => (),
+    }
 }
 
 /// `ns` as milliseconds with three decimals, such as `1.250 ms`.
