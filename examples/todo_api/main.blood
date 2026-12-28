@@ -111,20 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
     }
     let served: Result<(), str> = try {
         let port: u16 = if rest.len() == 1 { std.num.parse_u64(rest[0])?.to_u16() } else { 8080 }
-        let contract: http.ApiContract = Todos.Http.contract()
-        let rules: plasma.authz.AuthorizationOptions = authorization()
-        let bearer: plasma.auth.JwtBearerOptions = bearer_options()
-        let origins: plasma.harden.CorsOptions = cors_policies()
-        let headers: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {}
-        let redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: https_redirect }
-        let document: str = openapi()?
-        // Fail on a bad rule now, not once per thread.
-        let _plan: plasma.authz.Plan = plasma.authz.Plan.compile(contract, rules)?
-        std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
-        if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
-        let proxy: plasma.harden.ForwardedOptions = forwarding()
-        let limits: plasma.harden.RateLimitOptions = rate_limits()
-        let caching: plasma.cache.HybridCacheOptions = hybrid_cache()
+        let api: plasma.stack.ApiOptions = api_options(openapi()?, https_redirect)
         let registry: metrics.Registry = metrics.Registry.new()
         defer registry.close()
         // The store, the authenticator, the rate-limit counters, the cache and the metrics are
@@ -132,17 +119,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         // reuses the same cached answers and records into the same histogram. Each thread
         // builds its own request pipeline around them.
         provide {
-            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer),
-            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(caching),
+            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(forwarding()), plasma.harden.RateLimitStore.Memory(api.rate_limits),
+            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
             plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
         } {
-            plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers, redirect) }?
+            std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
+            if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
+            plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, api) }?
         }
         .Ok(())
     } catch {
         std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
-        plasma.authz.ConfigError { message } => .Err(message),
         plasma.harden.ConfigError { message } => .Err(message),
         plasma.cache.ConfigError { message } => .Err(message),
         plasma.openapi.DocumentError { message } => .Err(message),
@@ -158,8 +146,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
     0
 }
 
-/// One thread of the server: its request pipeline around the shared store and authenticator.
-priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plasma.authz.AuthorizationOptions, document: str, origins: plasma.harden.CorsOptions, headers: plasma.harden.HeaderPolicy, redirect: plasma.harden.HttpsRedirectOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+/// How the to-do API tunes `plasma.stack`'s defaults. Redirecting to https is off unless
+/// `https_redirect`: without a TLS proxy in front, local plain-http clients would be sent to an
+/// https port nobody serves.
+pub fn api_options(document: str, https_redirect: bool) -> plasma.stack.ApiOptions {
+    plasma.stack.ApiOptions {
+        contract: Todos.Http.contract(),
+        authorization: authorization(),
+        hosts: allowed_hosts(),
+        cors: cors_policies(),
+        rate_limits: rate_limits(),
+        timeouts: timeouts(),
+        https_redirect: plasma.harden.HttpsRedirectOptions { enabled: https_redirect },
+        compression: compression(),
+        decompression: decompression(),
+        response_cache: response_caching(),
+        openapi: document.clone(),
+        request_log: request_log(),
+    }
+}
+
+/// One thread of the server: the app's own layers, inside `plasma.stack`'s defaults.
+priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         provide {
             // One text line per request on stderr.
@@ -169,42 +177,15 @@ priv fn serve_shard(listener: std.os.Fd, contract: http.ApiContract, rules: plas
             TodoChecks,
             TodosApp,
             http.Exchange.FromApp,
-            plasma.compress.RequestDecompression(decompression()),
             // Inside `Authorize`, so it only sees authorized requests, with their caller.
-            plasma.cache.OutputCache(contract, output_cache()),
-            plasma.authz.Authorize(contract, rules),
-            plasma.cache.ResponseCache(contract, response_caching()),
-            // Outside `ResponseCache`, so a `304` keeps the `Cache-Control` it added.
-            plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
-            plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
-            // Outside the caches and the document, so they keep plain bodies and send them
-            // compressed.
-            plasma.compress.ResponseCompression(compression()),
-            plasma.harden.RequestTimeouts(contract, timeouts()),
-            plasma.harden.RateLimit(contract, rate_limits()),
-            plasma.harden.CorsPolicies(contract, origins),
-            // Off unless `--https-redirect`: without a TLS proxy in front, local plain-http
-            // clients would be sent to an https port nobody serves.
-            plasma.harden.HttpsRedirection(redirect),
-            // Outside the redirect, authentication and the rate limits, so a probe from this
-            // host needs no token, isn't counted and isn't redirected. Inside the host check.
-            plasma.health.Health(plasma.health.HealthOptions {}),
-            plasma.harden.AllowedHosts(allowed_hosts()),
-            plasma.harden.SecurityHeaders(headers),
-            // Outside every layer that refuses requests, so refusals are measured too.
-            plasma.observe.RequestMetrics,
-            // Last, so it logs every answer, refusals included.
-            plasma.observe.RequestLog(request_log()),
+            plasma.cache.OutputCache(api.contract, output_cache()),
             http.SseHub.None,
             http.Ticker.None,
         } {
-            plasma.host.serve_on(listener)?
+            plasma.stack.serve_api_on(listener, api)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        // `main` compiled the rules before serving, so this doesn't happen.
-        plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
-        plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
         plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }

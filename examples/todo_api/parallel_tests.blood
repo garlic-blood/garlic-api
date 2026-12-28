@@ -35,36 +35,37 @@ priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
     ..
 }
 
-/// One shard: the served pipeline around the shared store, authenticator, rate-limit counters
-/// and cache, tagged with the shard's number.
+/// One shard: the served stack, `plasma.stack.serve_api_on` with todo_api's options, around the
+/// shared store, authenticator, rate-limit counters and cache, tagged with the shard's number.
 priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let index: u64 = Fleet.join()
+    let api: plasma.stack.ApiOptions = api_options("", false)
+    api.serve = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }
     try {
         provide {
+            std.Log.Null,
             plasma.authz.Caller.Slot,
+            TodoChecks,
             TodosApp,
             http.Exchange.FromApp,
-            plasma.cache.OutputCache(Todos.Http.contract(), output_cache()),
-            plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-            plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
+            plasma.cache.OutputCache(api.contract, output_cache()),
             ShardTag(index),
             http.SseHub.None,
             StopWhenAsked,
         } {
-            plasma.host.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 })?
+            plasma.stack.serve_api_on(listener, api)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        plasma.authz.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
-        plasma.harden.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
         plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }
 
-/// One answer: its status, the shard that sent it, and its body.
+/// One answer: its status, the shard that sent it, its header lines in lower case, and its body.
 priv struct Answer {
     status: u16,
     shard: str,
+    head: str,
     body: str,
 }
 
@@ -102,6 +103,7 @@ priv fn call(port: u16, request: str) -> Answer needs { std.sys.Net } fails { st
     let bytes: [u8] = text
     let status: u64 = if bytes.len() >= 12 { (try std.num.parse_u64(text[9..12].clone())).ok() ?? 0 } else { 0 }
     let shard: str = ""
+    let head: str = ""
     let body: str = ""
     let lines: Vec<str> = std.text.split(text, "\r\n")
     let in_body: bool = false
@@ -110,9 +112,12 @@ priv fn call(port: u16, request: str) -> Answer needs { std.sys.Net } fails { st
             body = std.text.join([l.clone() for l in lines[i..lines.len()]], "\r\n")
             break
         }
-        if lines[i].is_empty() { in_body = true } else if std.text.ascii_lower_str(lines[i]).starts_with("x-shard: ") { shard = lines[i][9..lines[i].len()].clone() }
+        if lines[i].is_empty() { in_body = true } else {
+            head = "$head${std.text.ascii_lower_str(lines[i])}\n"
+            if std.text.ascii_lower_str(lines[i]).starts_with("x-shard: ") { shard = lines[i][9..lines[i].len()].clone() }
+        }
     }
-    Answer { status: status.to_u16(), shard, body }
+    Answer { status: status.to_u16(), shard, head, body }
 }
 
 priv fn post_todo(port: u16, token: str, title: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
@@ -137,7 +142,8 @@ priv struct Seen {
 }
 
 priv fn note_shard(mut seen: Seen, shard: str) {
-    if !seen.shards.contains(shard) { seen.shards.push(shard.clone()) }
+    // A refusal from a default layer, such as a 429, doesn't reach the shard's tag.
+    if !shard.is_empty() && !seen.shards.contains(shard) { seen.shards.push(shard.clone()) }
 }
 
 /// Writes up to the limit, one write past it, then lists from new connections until every
@@ -272,5 +278,83 @@ test "a request handled between another's head and its body doesn't take that ca
         }
         assert quick.0 == 201 && quick.1.contains("\"title\":\"quick\"") && quick.1.contains("bob")
         assert slow.0 == 201 && slow.1.contains("\"title\":\"slow upload\"") && slow.1.contains("ada") && !slow.1.contains("bob")
+    }
+}
+
+test "the served stack refuses a bad rule on every shard and reports it once, before serving" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let bad_auth: plasma.stack.ApiOptions = api_options("", false)
+    bad_auth.authorization.rules.push(plasma.authz.EndpointRule { operation: "nope", policy: "admin" })
+    let bad_limit: plasma.stack.ApiOptions = api_options("", false)
+    bad_limit.rate_limits.rules.push(plasma.harden.RateLimitRule { operation: "nope", policy: "writes" })
+    let bad_host: plasma.stack.ApiOptions = api_options("", false)
+    bad_host.hosts.push("*.")
+    let bad_redirect: plasma.stack.ApiOptions = api_options("", true)
+    bad_redirect.https_redirect.https_port = 0
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
+        TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+    } {
+        for (api, says) in [(bad_auth, "nope"), (bad_limit, "nope"), (bad_host, "*."), (bad_redirect, "port 0")] {
+            let probe: std.os.Fd = http.listen(0)?
+            let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
+            std.sys.Net.close_quiet(move probe)
+            let served: Result<(), std.sys.IoError> = try plasma.host.serve_parallel(port, SHARDS) { listener => try serve_shard(listener, api) }
+            let .Err(e) = served else { assert false; return }
+            let message: str = std.text.show(e)
+            assert message.contains("configuration: ") && message.contains(says)
+        }
+    }
+}
+
+test "the served stack: probes need no token, and refusals carry security headers" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        Fleet.Live,
+    } {
+        let probe: std.os.Fd = http.listen(0)?
+        let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port != 0
+        let answers: Vec<Answer> = scope {
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
+            let client: std.tasks.Task<Vec<Answer>, std.sys.IoError> = fork {
+                defer { Fleet.stop() }
+                wait_ready(port)?
+                let got: Vec<Answer> = [
+                    call(port, "GET /health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?,
+                    call(port, "GET /api/todos HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?,
+                    call(port, "GET /health/live HTTP/1.1\r\nHost: attacker.example\r\nConnection: close\r\n\r\n")?,
+                ]
+                got
+            }
+            let driven: Result<Vec<Answer>, std.sys.IoError> = std.tasks.Task.join(move client)
+            let served: Result<(), std.sys.IoError> = std.tasks.Task.join(move server)
+            if served is .Err(e) { fail e }
+            driven?
+        }
+        // A probe needs no token.
+        assert answers[0].status == 200
+        assert answers[1].status == 401 && answers[1].head.contains("www-authenticate: bearer")
+        // The host check runs before health, so a rebinding page can't probe it.
+        assert answers[2].status == 400
+        // Every answer, refusals included, carries the security headers.
+        for a in answers {
+            assert a.head.contains("x-content-type-options: nosniff\n") && a.head.contains("cache-control: no-store\n")
+        }
     }
 }

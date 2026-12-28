@@ -13,6 +13,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.authz` | Policies, endpoint rules and the `Authorize` middleware. |
 | `plasma.harden` | `Cors`, `SecurityHeaders`, the loopback origin check, forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts. |
 | `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
+| `plasma.stack` | `serve_api_on` and `ApiOptions`: every default layer below in one fixed order, with secure defaults. |
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
@@ -481,34 +482,51 @@ Every answer was the expected `200` or `304`. With caching off, a `304` saves on
 
 ## Putting it together
 
-Layers wrap from left to right, so the last one in the list sees each request first:
+`plasma.stack.serve_api_on(listener, api)` serves an API inside every default layer, in a fixed order. `ApiOptions` names the contract and the authorization rules, and every other field has a secure default: hosts limited to loopback, security headers, 30-second timeouts, compression, `ETag`s, health probes, and the request log. The app provides what is its own (its handlers, the layers that belong inside authorization such as `OutputCache`, and its `http.SseHub` and `http.Ticker`), then calls it:
 
 ```rust
+let api: plasma.stack.ApiOptions = plasma.stack.ApiOptions {
+    contract: Todos.Http.contract(),
+    authorization: authorization(),
+    cors: cors_policies(),
+    rate_limits: rate_limits(),
+    openapi: document,
+}
 provide {
-    TodoStore.Memory, plasma.validation.Messages.English,
-    plasma.auth.Authenticator.JwtBearer(move key, bearer), plasma.authz.Caller.Slot,
     std.Log.Null, log.Stderr(log.Stderr.Config {}),
-    TodoChecks, TodosApp, http.Exchange.FromApp,
-    plasma.compress.RequestDecompression(decompression),
-    plasma.authz.Authorize(contract, rules),
-    plasma.openapi.Serve(document, plasma.openapi.ServeOptions {}),
-    plasma.compress.ResponseCompression(compression),
-    plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy),
-    plasma.harden.RequestTimeouts(contract, timeouts),
-    plasma.harden.RateLimitStore.Memory(limits), plasma.harden.RateLimit(contract, limits),
-    plasma.harden.CorsPolicies(contract, origins),
-    plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions {}),
-    plasma.health.Health(plasma.health.HealthOptions {}),
-    plasma.harden.AllowedHosts(hosts),
-    plasma.harden.SecurityHeaders(headers),
-    plasma.observe.RequestLog(request_log),
-    http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, http.Ticker.None,
+    plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
+    plasma.cache.OutputCache(api.contract, output_cache()),
+    http.SseHub.None, http.Ticker.None,
 } {
-    http.serve_exchange(8080)?
+    plasma.stack.serve_api_on(listener, api)?
 }
 ```
 
-`Serve` sits outside `Authorize`, so the document is public, as .NET's is; move it inside to require a signed-in caller. `AllowedHosts` sees each request first, so only allowed hosts are redirected to, and `RateLimit` sits inside `CorsPolicies`, so browsers can read a `429` and, since the policy exposes it, its `Retry-After`. `ResponseCompression` sits outside `Serve` and the caches, so the document and cached answers go out compressed. `Health` sits outside the redirect, the rate limits and `Authorize`, so a probe needs no token, isn't counted and isn't redirected, but inside `AllowedHosts`. `RequestLog` comes last and logs every answer, refusals and probes included. The to-do example's readiness check, `TodoChecks`, reports `Degraded` once its store is full. In tests, use the same list without the last four layers and call `http.TestServer.new()?.call(...)`; [`examples/todo_api/api_tests.blood`](../examples/todo_api/api_tests.blood) shows each case.
+From the app outward, the layers are:
+
+1. `RequestDecompression`
+2. `Authorize`
+3. `ResponseCache`
+4. `ConditionalRequests`
+5. `openapi.Serve`
+6. `ResponseCompression`
+7. `RequestTimeouts`
+8. `RateLimit`
+9. `CorsPolicies`
+10. `HttpsRedirection`
+11. `Health`
+12. `AllowedHosts`
+13. `SecurityHeaders`
+14. `RequestMetrics`
+15. `RequestLog`
+
+`Serve` sits outside `Authorize`, so the document is public, as .NET's is. `AllowedHosts` sees each request before the redirect, so only allowed hosts are redirected to. `RateLimit` sits inside `CorsPolicies`, so browsers can read a `429` and, since the policy exposes it, its `Retry-After`. `ResponseCompression` sits outside `Serve` and the caches, so the document and cached answers go out compressed. `Health` sits outside the redirect, the rate limits and `Authorize`, so a probe needs no token, isn't counted and isn't redirected, but inside `AllowedHosts`. `RequestMetrics` and `RequestLog` come last, so refusals and probes are measured and logged too.
+
+`plasma.observe.ServeMetrics` isn't in the list, because it answers anyone. The to-do example serves its metrics from the admin-only `GET /api/admin/metrics` with `plasma.observe.metrics_response()`.
+
+A configuration a layer refuses, such as a rule naming an unknown operation, a host pattern that can't match or HTTPS port 0, fails `serve_api_on` with a `std.sys.IoError` whose message starts with `configuration:`. Layers check their options before the server accepts a connection, so under `serve_parallel` every thread stops at once and the error is reported once.
+
+To change the order or leave a default out, list the layers yourself and end in `plasma.host.serve_on(listener)`, as `serve_api_on` does. In tests, list the layers you exercise and call `http.TestServer.new()?.call(...)`; [`examples/todo_api/api_tests.blood`](../examples/todo_api/api_tests.blood) shows each case, and [`parallel_tests.blood`](../examples/todo_api/parallel_tests.blood) serves the whole stack on real sockets. The to-do example's readiness check, `TodoChecks`, reports `Degraded` once its store is full.
 
 ## OpenAPI
 
@@ -600,16 +618,16 @@ provide {
 
 ## Every core
 
-`plasma.host.serve` runs on one thread. `plasma.host.serve_parallel(port, threads)` opens one `SO_REUSEPORT` listener per thread and calls your closure with each one. Services every thread must share, such as the store and the `Authenticator`, are `shareable` and are provided once around the call. The request pipeline is built per thread, in a named function that ends in `plasma.host.serve_on(listener)`. Blood refuses the closure when it provides non-shareable layers itself, so the stack has to live in a named function:
+`plasma.host.serve` runs on one thread. `plasma.host.serve_parallel(port, threads)` opens one `SO_REUSEPORT` listener per thread and calls your closure with each one. Services every thread must share, such as the store and the `Authenticator`, are `shareable` and are provided once around the call. The request pipeline is built per thread, in a named function that ends in `plasma.stack.serve_api_on(listener, api)` or `plasma.host.serve_on(listener)`. Blood refuses the closure when it provides non-shareable layers itself, so the stack has to live in a named function:
 
 ```rust
 provide { std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer) } {
-    plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, contract, rules, document, origins, headers) }?
+    plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, api) }?
 }
 
-fn serve_shard(listener: std.os.Fd, ...) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    provide { plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp, plasma.authz.Authorize(contract, rules), ..., http.SseHub.None, http.Ticker.None } {
-        plasma.host.serve_on(listener)?
+fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, ... } fails { std.sys.IoError } {
+    provide { plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
+        plasma.stack.serve_api_on(listener, api)?
     }
 }
 ```

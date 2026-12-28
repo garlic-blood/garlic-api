@@ -357,10 +357,11 @@ pub struct ServeOptions {
 
 /// `MapOpenApi()`: answers `GET options.path` with `document` and passes every other request
 /// to the exchange below. Provide it outside `plasma.authz.Authorize` for a public document, as
-/// .NET's is by default, or inside it to require a signed-in caller.
+/// .NET's is by default, or inside it to require a signed-in caller. An empty `document` serves
+/// nothing and passes every request through.
 pub layer Serve(document: str, options: ServeOptions): http.Exchange needs { http.Exchange } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, options.path, options.route_id)?
+        if !document.is_empty() { b.add(http.Method.Get, options.path, options.route_id)? }
         http.Exchange.routes(mut b)?
     }
 
