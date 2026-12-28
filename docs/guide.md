@@ -17,7 +17,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.2 or 3.1 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
 | `plasma.config` | Typed settings from layered sources (files, environment variables, flags) through a swappable `ConfigProvider`, validated at startup, with secrets that never show. |
-| `plasma.versioning` | API versions composed from contracts, read from the URL, a header or the query, with deprecation headers and one OpenAPI document per version. |
+| `plasma.versioning` | API versions composed from contracts, read from the URL, a header, the query or the media type, with deprecation headers and one OpenAPI document per version. |
 | `plasma.sse` | Typed Server-Sent Events results, an event log for `Last-Event-ID` resumption, and the `Streams` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 | `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
@@ -597,7 +597,7 @@ pub fn versions() -> plasma.versioning.VersioningOptions {
 
 `plasma.versioning.ApiVersioning(contract, versions())` then does what Asp.Versioning does for minimal APIs. Provide it outside the app's own layers, such as the output cache, and inside `Authorize`, with `plasma.versioning.Requested.Slot` before the handlers. It works like this:
 
-- **Reading.** It reads the version a request names from a URL segment (`/api/v2/...`, from the template `/api/v{version}`), an `api-version` header, or an `?api-version=` query. A request that names none gets `default`.
+- **Reading.** It reads the version a request names from a URL segment (`/api/v2/...`, from the template `/api/v{version}`), an `api-version` header, an `?api-version=` query, or, when `VersioningOptions.readers` lists `.MediaType {}`, a media type parameter in `Accept` or `Content-Type` (`application/json; v=2`). The media type reader is opt-in, since a client may already send such a parameter for other reasons; the to-do example turns it on. A request that names none gets `default`.
 - **Refusing.** A version the route's operation isn't in gets a `400` RFC 9457 problem with `code: "UnsupportedApiVersion"` and the versions the route has. When two readers disagree, the answer is `400` with `AmbiguousApiVersion`.
 - **Reporting.** Every answer from a versioned route lists the versions it is in as `api-supported-versions` and `api-deprecated-versions`.
 - **Deprecation.** A deprecated version's answers also carry `Deprecation` (RFC 9745, `@<seconds>`), `Sunset` (RFC 8594) and `Link` with `rel="deprecation sunset"`, from the version's `deprecated_at`, `sunset` and `link`.
@@ -812,4 +812,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Versioning reads a version from the URL, a header or the query, but not from the media type (`application/json; v=2`). In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

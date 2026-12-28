@@ -19,6 +19,9 @@ test "version 2 answers the list as a page, and version 1 keeps the array" {
         // No version named is version 1, and the array it always answered.
         let old = srv.call(http.TestReq.get("/api/todos").bearer(ada))
         assert old.status == 200 && old.json<Vec<Todo>>()?.len() == 1 && old.header("api-supported-versions") == .Some("1")
+        // The version can ride on the media type too.
+        assert srv.call(http.TestReq.get("/api/todos").bearer(ada).header("Accept", "application/json; v=2")).status == 400
+        assert srv.call(http.TestReq.get("/api/todos").bearer(ada).header("Accept", "application/json; v=1")).status == 200
         // Version 2 has no bare array, and shared routes answer for either version.
         assert srv.call(http.TestReq.get("/api/todos").bearer(ada).header("api-version", "2")).status == 400
         assert srv.call(http.TestReq.get("/api/todos/1?api-version=2").bearer(ada)).header("api-supported-versions") == .Some("1, 2")

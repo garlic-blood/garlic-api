@@ -134,7 +134,8 @@ pub service Todos {
 
 /// The API's versions. Version 2 answers the list as a [[TodoPage]] at `/api/v2/todos`, and
 /// every other route is in both. A request names its version in the URL (`/api/v2/...`), an
-/// `api-version` header or an `?api-version=` query, or gets version 1.
+/// `api-version` header, an `?api-version=` query or `Accept: application/json; v=2`, or gets
+/// version 1.
 pub fn versions() -> plasma.versioning.VersioningOptions {
     let all: http.ApiContract = Todos.Http.contract()
     plasma.versioning.VersioningOptions {
@@ -143,6 +144,8 @@ pub fn versions() -> plasma.versioning.VersioningOptions {
             plasma.versioning.Version.of("2", all).without(["list"]),
         ],
         default: "1",
+        // The media type reader is opt-in.
+        readers: [.UrlSegment {}, .Header {}, .Query {}, .MediaType {}],
     }
 }
 

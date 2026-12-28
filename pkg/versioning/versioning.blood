@@ -10,7 +10,8 @@
 ///     let v1: Version = Version.of("1", Todos.Http.contract()).without(["list_v2"])
 ///     let v2: Version = Version.of("2", Todos.Http.contract()).without(["list"])
 ///
-/// [[ApiVersioning]] reads the version a request asks for, from the URL, a header or the query,
+/// [[ApiVersioning]] reads the version a request asks for, from the URL, a header, the query or
+/// a media type parameter,
 /// answers `400` for one the route doesn't have, and reports the versions in the answer's
 /// headers. [[document]] builds one OpenAPI document per version.
 namespace plasma.versioning
@@ -72,6 +73,11 @@ pub enum Reader {
     Header { name: str = "api-version" },
     /// A query parameter, `?api-version=2` by default.
     Query { name: str = "api-version" },
+    /// A media type parameter in `Accept` or `Content-Type`, such as
+    /// `Accept: application/json; v=2`, as Asp.Versioning's `MediaTypeApiVersionReader`. Not
+    /// among the default readers: list it in [[VersioningOptions.readers]] to use it, since a
+    /// client may already send such a parameter for other reasons.
+    MediaType { parameter: str = "v" },
 }
 
 /// How [[ApiVersioning]] reads and checks versions.
@@ -162,7 +168,9 @@ pub layer ApiVersioning(contract: http.ApiContract, options: VersioningOptions):
         let .Some(op) = operations.lookup(meta.route_id) else { return http.Exchange.handle(meta, mut req, body) }
         let asked: Vec<str> = []
         for r in options.readers {
-            if read(r, req) is .Some(v) && !asked.contains(v) { asked.push(v) }
+            for v in read(r, req) {
+                if !asked.contains(v) { asked.push(v.clone()) }
+            }
         }
         if asked.len() > 1 {
             return http.Outcome.Reply(problem(.Ambiguous, "The request names API versions ${std.text.join(asked, ", ")}; name one."))
@@ -215,33 +223,61 @@ priv fn route_operations(contract: http.ApiContract) -> Map<u32, str> needs { ht
     out
 }
 
-/// The version `r` finds in `req`, if any.
-priv fn read(r: Reader, req: http.Request) -> Option<str> {
+/// The versions `r` finds in `req`: none or one, or for a media type one from each of `Accept`
+/// and `Content-Type`.
+priv fn read(r: Reader, req: http.Request) -> Vec<str> {
     match r {
-        .Header { name } => {
-            let .Some(v) = req.header(name) else { return .None }
-            let t: str = v.trim()
-            if t.is_empty() { .None } else { .Some(t) }
-        },
+        .Header { name } => some(req.header(name) ?? ""),
         .Query { name } => {
             let query: str = std.bytes.to_str(req.query()) ?? ""
             let found: Option<str> = try std.url.query_param(query, name)
-            let .Some(v) = found else { return .None }
-            let t: str = v.trim()
-            if t.is_empty() { .None } else { .Some(t) }
+            some(found ?? "")
         },
         .UrlSegment { template } => {
-            let .Some(at) = (try template.find("{version}")).ok() else { return .None }
+            let .Some(at) = (try template.find("{version}")).ok() else { return [] }
             let before: str = template[0..at].clone()
             let path: str = std.bytes.to_str(req.path()) ?? ""
-            if !path.starts_with(before) { return .None }
+            if !path.starts_with(before) { return [] }
             let rest: str = path[before.len()..].clone()
             let end: u64 = (try rest.find("/")).ok() ?? rest.len()
             let segment: str = rest[0..end].clone()
-            if segment.is_empty() || !std.text.is_ascii_digit(std.bytes.of_str(segment)[0]) { return .None }
-            .Some(segment)
+            if segment.is_empty() || !std.text.is_ascii_digit(std.bytes.of_str(segment)[0]) { return [] }
+            [segment]
+        },
+        .MediaType { parameter } => {
+            let out: Vec<str> = []
+            for name in ["Accept", "Content-Type"] {
+                for v in media_versions(req.header(name) ?? "", parameter) {
+                    if !out.contains(v) { out.push(v.clone()) }
+                }
+            }
+            out
         },
     }
+}
+
+/// `[text]` trimmed, or nothing when it is blank.
+priv fn some(text: str) -> Vec<str> {
+    let t: str = text.trim()
+    if t.is_empty() { [] } else { [t] }
+}
+
+/// The values of `parameter` in a header listing media types, such as
+/// `application/json; v=2, text/plain` for `v`. Names match without case, and a quoted value
+/// loses its quotes.
+priv fn media_versions(header: str, parameter: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let wanted: str = std.text.ascii_lower_str(parameter)
+    for range in std.text.split(header, ",") {
+        let parts: Vec<str> = std.text.split(range, ";")
+        for i in 1..parts.len() {
+            let .Ok(pair) = try std.text.split_once(parts[i], "=") else { continue }
+            if std.text.ascii_lower_str(pair.before.trim()) != wanted { continue }
+            let v: str = std.text.replace(pair.after.trim(), "\"", "")
+            if !v.is_empty() && !out.contains(v) { out.push(v) }
+        }
+    }
+    out
 }
 
 /// The names of the versions that have `op`, deprecated ones or the others.

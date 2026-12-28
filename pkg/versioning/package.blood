@@ -1,5 +1,5 @@
-/// `plasma.versioning`: API versions composed from contracts, read from the URL, a header or the
-/// query, with one OpenAPI document per version.
+/// `plasma.versioning`: API versions composed from contracts, read from the URL, a header, the
+/// query or the media type, with one OpenAPI document per version.
 Package {
     name: "plasma.versioning"
     version: "0.1.0"

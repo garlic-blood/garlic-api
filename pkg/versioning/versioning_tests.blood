@@ -47,6 +47,31 @@ test "the URL, a header or the query names the version, and the default covers n
     }
 }
 
+test "a media type parameter in Accept or Content-Type names the version, when it's listed" {
+    // Off by default: the parameter means nothing.
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/api/items/7").header("Accept", "application/json; v=3")).body_text()? == "item 7 for v2"
+    }
+    let with_media: VersioningOptions = options()
+    with_media.readers.push(.MediaType {})
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), with_media) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/api/items/7").header("Accept", "application/json; v=3")).body_text()? == "item 7 for v3"
+        // Another range in the list, a parameter name in capitals, and a quoted value.
+        assert srv.call(http.TestReq.get("/api/items/7").header("Accept", "text/plain, application/json;charset=utf-8; V=\"1\"")).body_text()? == "item 7 for v1"
+        assert srv.call(http.TestReq.get("/api/items/7").header("Content-Type", "application/json; v=3")).body_text()? == "item 7 for v3"
+        // A media type without the parameter names nothing, so the default applies.
+        assert srv.call(http.TestReq.get("/api/items/7").header("Accept", "application/json; q=0.9")).body_text()? == "item 7 for v2"
+        // It agrees with the URL, or it's ambiguous.
+        assert srv.call(http.TestReq.get("/api/v2/items").header("Accept", "application/json; v=2")).status == 200
+        let mixed = srv.call(http.TestReq.get("/api/items/7").header("Accept", "application/json; v=1").header("Content-Type", "application/json; v=3"))
+        assert mixed.status == 400 && std.json.Value.parse(mixed.body_text()?)?.get("code")?.as_str() == .Some("AmbiguousApiVersion")
+        let unknown = srv.call(http.TestReq.get("/api/items/7").header("Accept", "application/json; v=9"))
+        assert unknown.status == 400 && std.json.Value.parse(unknown.body_text()?)?.get("code")?.as_str() == .Some("UnsupportedApiVersion")
+    }
+}
+
 test "a version the route doesn't have, or two different ones, is a 400 problem" {
     provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), options()) } {
         let srv: http.TestServer = http.TestServer.new()?
