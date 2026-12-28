@@ -243,24 +243,28 @@ pub struct Verified {
 /// header isn't a JSON object with a string `alg`, repeats a member, or has `crit` or another
 /// parameter that changes how a token is processed (`b64`, `zip`, `enc`), none of which this
 /// package implements.
-pub fn peek_header(token: str) -> Header fails { Refused } {
-    let read: Result<Header, std.json.Bad> = try read_header(token)
+pub fn peek_header(token: str, limits: jwt.Limits = jwt.Limits {}) -> Header fails { Refused } {
+    let read: Result<Header, std.json.Bad> = try read_header(token, limits)
     match read {
         .Ok(h) => h,
         .Err(e) => fail Refused { reason: "the token's header is unacceptable: ${e.expected}" },
     }
 }
 
-priv fn read_header(token: str) -> Header fails { std.json.Bad } {
+priv fn read_header(token: str, limits: jwt.Limits) -> Header fails { std.json.Bad } {
     let parts: Vec<str> = token.split(".")
     if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() { fail bad("compact JWS") }
+    // Bounded before decoding, as jwt does: the header is read before the signature is checked.
+    if parts[0].len() > encoded_len(limits.max_header_bytes) { fail too_large(limits.max_header_bytes, "header bytes") }
     let raw: Vec<u8> = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[0]), .UrlNoPad, .Strict)).ok() ?? fail bad("base64url")
+    if raw.len() > limits.max_header_bytes { fail too_large(limits.max_header_bytes, "header bytes") }
     let root: std.json.Cursor = std.json.Cursor.new(raw)
     if !(root.kind()? is .Object) { fail bad("a JSON object") }
     let h: Header = Header {}
     let seen: Vec<str> = []
     loop {
         let .Some(f) = root.next_field()? else { break }
+        if seen.len() >= limits.max_header_fields { fail too_large(limits.max_header_fields, "header fields") }
         let name: str = f.key_str()?
         if seen.contains(name) { fail bad("unique members") }
         seen.push(name.clone())
@@ -278,6 +282,12 @@ priv fn read_header(token: str) -> Header fails { std.json.Bad } {
     h
 }
 
+/// What [[jwt.Limits]] refuses: more than `max` of `what`, as jwt's `TokenTooLarge`.
+priv fn too_large(max: u64, what: str) -> std.json.Bad { bad("at most $max $what (TokenTooLarge)") }
+
+/// The longest unpadded base64url text that can decode to at most `max` bytes.
+priv fn encoded_len(max: u64) -> u64 { (max / 3) * 4 + [0u64, 2, 3][max % 3] }
+
 priv fn bad(expected: str) -> std.json.Bad {
     std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Other }
 }
@@ -288,7 +298,7 @@ priv fn bad(expected: str) -> std.json.Bad {
 /// decoded only after the signature verifies.
 pub fn verify(token: str, keys: Vec<JwtKey>, policy: jwt.Validation) -> Verified fails { Refused } {
     if token.len() > policy.limits.max_token_bytes { fail refused("the token is too large") }
-    let header: Header = peek_header(token)?
+    let header: Header = peek_header(token, policy.limits)?
     let .Some(alg) = jws_algorithm(header.alg) else { fail refused("the token's alg is not accepted") }
     if policy.required_typ is .Some(want) {
         let .Some(typ) = header.typ else { fail refused("the token has no typ") }
@@ -304,11 +314,15 @@ pub fn verify(token: str, keys: Vec<JwtKey>, policy: jwt.Validation) -> Verified
         }
     }
     if !verified { fail refused("no key for the token's kid and alg verifies its signature") }
-    if parts[1].len() > policy.limits.max_payload_bytes * 4 / 3 + 4 { fail refused("the payload is too large") }
+    if parts[1].len() > encoded_len(policy.limits.max_payload_bytes) { fail refused("the payload is too large") }
     let .Some(raw) = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .UrlNoPad, .Strict)).ok() else { fail refused("the payload isn't base64url") }
+    if raw.len() > policy.limits.max_payload_bytes { fail refused("the payload is too large") }
     let .Some(payload) = (try std.text.from_utf8(raw)).ok() else { fail refused("the payload isn't UTF-8") }
-    let read: Result<jwt.Claims, std.json.Bad> = try registered_claims(payload)
-    let .Ok(claims) = read else { fail refused("the payload isn't a JSON object with well-typed registered claims") }
+    let read: Result<jwt.Claims, std.json.Bad> = try registered_claims(payload, policy.limits)
+    let claims: jwt.Claims = match read {
+        .Ok(c) => c,
+        .Err(e) => fail refused("the payload isn't a JSON object with well-typed registered claims: ${e.expected}"),
+    }
     let checked: Result<(), jwt.Error> = try jwt.validate_claims(claims, policy)
     if checked is .Err(e) { fail refused("the token's claims failed validation: ${std.text.show(e)}") }
     Verified { algorithm: alg, kid: header.kid, typ: header.typ, claims, payload_json: payload }
@@ -372,14 +386,16 @@ priv fn short_media_type(t: str) -> str {
 }
 
 /// The registered claims (RFC 7519 section 4.1) of `payload`. Fails when the payload isn't a
-/// JSON object, repeats a member, or has a registered claim of the wrong type.
-priv fn registered_claims(payload: str) -> jwt.Claims fails { std.json.Bad } {
+/// JSON object, repeats a member, has a registered claim of the wrong type, or passes
+/// `limits.max_payload_fields` or `limits.max_audience_entries`.
+priv fn registered_claims(payload: str, limits: jwt.Limits) -> jwt.Claims fails { std.json.Bad } {
     let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(payload))
     if !(root.kind()? is .Object) { fail bad("a JSON object") }
     let c: jwt.Claims = jwt.Claims.empty()
     let seen: Vec<str> = []
     loop {
         let .Some(f) = root.next_field()? else { break }
+        if seen.len() >= limits.max_payload_fields { fail too_large(limits.max_payload_fields, "payload fields") }
         let name: str = f.key_str()?
         if seen.contains(name) { fail bad("unique members") }
         seen.push(name.clone())
@@ -397,6 +413,7 @@ priv fn registered_claims(payload: str) -> jwt.Claims fails { std.json.Bad } {
                 let items: std.json.Cursor = f.value
                 loop {
                     let .Some(item) = items.next_elem()? else { break }
+                    if all.len() >= limits.max_audience_entries { fail too_large(limits.max_audience_entries, "audience entries") }
                     all.push(item.as_str()?)
                 }
                 c.aud = .Some(.Many(all))

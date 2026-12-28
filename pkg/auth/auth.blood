@@ -140,11 +140,12 @@ pub layer Authenticator.JwtBearerKeys(options: JwtBearerOptions): Authenticator 
             .Ok(t) => t,
             .Err(r) => return r,
         }
-        let peeked: Result<plasma.jose.Header, plasma.jose.Refused> = try plasma.jose.peek_header(token)
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let policy: jwt.Validation = claim_policy(options, now, jwt.AlgorithmSet.empty())
+        let peeked: Result<plasma.jose.Header, plasma.jose.Refused> = try plasma.jose.peek_header(token, policy.limits)
         let .Ok(header) = peeked else { return .Failure("the token's header is unacceptable") }
         let keys: Vec<plasma.jose.JwtKey> = plasma.jose.JwtKeys.find(header.kid)
-        let now: i64 = std.time.wall_ns() / 1_000_000_000
-        let verified: Result<plasma.jose.Verified, plasma.jose.Refused> = try plasma.jose.verify(token, keys, claim_policy(options, now, jwt.AlgorithmSet.empty()))
+        let verified: Result<plasma.jose.Verified, plasma.jose.Refused> = try plasma.jose.verify(token, keys, policy)
         match verified {
             .Ok(v) => principal_result(v.claims, v.payload_json, options),
             .Err(r) => .Failure(r.reason),

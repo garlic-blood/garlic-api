@@ -125,3 +125,62 @@ test "the static key source returns the keys a kid may name" {
         assert JwtKeys.find(.Some("whatever")).len() == 1
     }
 }
+
+/// [[policy]] with small limits the tokens in limit_fixtures_tests.blood sit exactly at, or one
+/// past, as gen_jose_limit_fixtures.py makes them.
+priv fn limit_policy() -> jwt.Validation {
+    let v: jwt.Validation = policy(1000)
+    v.limits = jwt.Limits { max_header_bytes: 160, max_header_fields: 4, max_payload_bytes: 512, max_payload_fields: 8, max_audience_entries: 3 }
+    v
+}
+
+/// Why `token` was refused under [[limit_policy]], or `""` when it verified.
+priv fn limit_refusal(token: str) -> str {
+    let keys: Vec<JwtKey> = jwk_set(LIMIT_JWKS) ?? []
+    let r: Result<Verified, Refused> = try verify(token, keys, limit_policy())
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.reason,
+    }
+}
+
+test "a payload with max_payload_fields fields verifies and one more is refused" {
+    for (at, over) in [(RS256_FIELDS_AT, RS256_FIELDS_OVER), (ES256_FIELDS_AT, ES256_FIELDS_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 8 payload fields")
+    }
+}
+
+test "an aud with max_audience_entries entries verifies and one more is refused" {
+    for (at, over) in [(RS256_AUD_AT, RS256_AUD_OVER), (ES256_AUD_AT, ES256_AUD_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 3 audience entries")
+    }
+}
+
+test "a payload of max_payload_bytes verifies and one byte more is refused" {
+    for (at, over) in [(RS256_PAYLOAD_AT, RS256_PAYLOAD_OVER), (ES256_PAYLOAD_AT, ES256_PAYLOAD_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over) == "the payload is too large"
+    }
+}
+
+test "a header of max_header_bytes verifies and one byte more is refused before the signature" {
+    for (at, over) in [(RS256_HEADER_AT, RS256_HEADER_OVER), (ES256_HEADER_AT, ES256_HEADER_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 160 header bytes")
+    }
+}
+
+test "a header with max_header_fields fields verifies and one more is refused" {
+    for (at, over) in [(RS256_HEADER_FIELDS_AT, RS256_HEADER_FIELDS_OVER), (ES256_HEADER_FIELDS_AT, ES256_HEADER_FIELDS_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 4 header fields")
+    }
+}
+
+test "a claim named twice through an escape is still refused" {
+    // {"sub":"ada","s\u0075b":"eve"}: unescaped, both keys are "sub".
+    let r: Result<jwt.Claims, std.json.Bad> = try registered_claims(r#"{"sub":"ada","s\u0075b":"eve"}"#, jwt.Limits {})
+    assert (r.err() ?? bad("")).expected == "unique members"
+}
