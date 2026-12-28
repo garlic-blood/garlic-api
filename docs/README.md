@@ -13,7 +13,7 @@ Routing, parameter binding, typed results and route groups come from Blood's `@d
 - **`plasma.jose`** and **`plasma.jwks`**: RSA, ECDSA and EdDSA tokens, JWK Sets, and keys fetched from an identity provider.
 - **`plasma.harden`**: security headers, CORS, allowed hosts, forwarded headers, HTTPS redirection, rate limits and request timeouts.
 - **`plasma.cache`**: `HybridCache`, output caching, `Cache-Control` rules and `ETag`s.
-- **`plasma.openapi`**: OpenAPI 3.2 documents, with schemas from your types, event streams, and security from your rules.
+- **`plasma.openapi`**: OpenAPI 3.2 documents (or 3.1, for older tools), with schemas from your types, event streams, and security from your rules.
 - **`plasma.sse`**: typed Server-Sent Events results, with event ids, `Last-Event-ID` resumption and `retry`, on every thread.
 - **`plasma.health`**, **`plasma.observe`** and **`plasma.compress`**: health probes, request logs, traces and metrics, and compression.
 - **`plasma.host`**: several HTTP surfaces on one server, and one thread per core.

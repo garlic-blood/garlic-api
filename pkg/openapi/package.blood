@@ -1,4 +1,4 @@
-/// `plasma.openapi`: OpenAPI 3.2 documents for `@derive(http.Api)` services, with JSON Schemas,
+/// `plasma.openapi`: OpenAPI 3.2 and 3.1 documents for `@derive(http.Api)` services, with JSON Schemas,
 /// typed error responses and security requirements from the authorization rules.
 Package {
     name: "plasma.openapi"

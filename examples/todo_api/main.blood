@@ -111,7 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
     }
     let served: Result<(), str> = try {
         let port: u16 = if rest.len() == 1 { std.num.parse_u64(rest[0])?.to_u16() } else { 8080 }
-        let api: plasma.stack.ApiOptions = api_options(openapi()?, https_redirect)
+        let api: plasma.stack.ApiOptions = api_options(openapi(.V3_2)?, https_redirect)
         let registry: metrics.Registry = metrics.Registry.new()
         defer registry.close()
         // The store, the authenticator, the rate-limit counters, the cache and the metrics are

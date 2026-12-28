@@ -1,4 +1,4 @@
-/// OpenAPI 3.2 documents, after .NET's `AddOpenApi()` and `MapOpenApi()`.
+/// OpenAPI 3.2 or 3.1 documents, after .NET's `AddOpenApi()` and `MapOpenApi()`.
 ///
 /// [[document]] joins three things an app already has: the route contract `@derive(http.Api)`
 /// emits (paths, parameter locations, statuses, error types), the schemas
@@ -26,8 +26,20 @@ pub enum SecurityScheme {
     OpenIdConnect { url: str },
 }
 
+/// The OpenAPI version a document declares.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    /// OpenAPI 3.1, for tools that don't read 3.2 yet. A stream route is still listed as
+    /// `text/event-stream`, with a string schema and its items under `x-itemSchema`.
+    V3_1,
+    /// OpenAPI 3.2, which describes a stream's items with `itemSchema`.
+    V3_2,
+}
+
 /// What [[document]] needs besides the contract and schemas.
 pub struct Options {
+    /// The OpenAPI version to declare.
+    pub version: Version = .V3_2,
     pub info: Info = Info {},
     /// Server URLs, such as `https://api.example.com`.
     pub servers: Vec<str> = [],
@@ -51,7 +63,7 @@ pub struct DocumentError {
     pub message: str,
 }
 
-/// The OpenAPI 3.2 document for `contract`, as JSON text. `schemas` are the texts
+/// The OpenAPI document for `contract`, as JSON text. `schemas` are the texts
 /// `{T}.schemas()` returns for the services in the contract; routes without one, such as the
 /// MCP endpoint's, get no schemas. Fails when `options.authorization` names something the
 /// contract doesn't have, or a schema text isn't the deriver's.
@@ -71,7 +83,8 @@ pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options)
         }
     }
 
-    let out: str = "{\"openapi\":\"3.2.0\",\"info\":{\"title\":${q(options.info.title)},\"version\":${q(options.info.version)}"
+    let declared: str = match options.version { .V3_1 => "3.1.0", .V3_2 => "3.2.0" }
+    let out: str = "{\"openapi\":\"$declared\",\"info\":{\"title\":${q(options.info.title)},\"version\":${q(options.info.version)}"
     if !options.info.description.is_empty() { out.push(",\"description\":${q(options.info.description)}") }
     out.push("}")
     if !options.servers.is_empty() {
@@ -177,7 +190,7 @@ priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Val
     if !params.is_empty() { out.push(",\"parameters\":[$params]") }
     if !body.is_empty() { out.push(",\"requestBody\":$body") }
 
-    let responses: Vec<(u16, str)> = [(ep.status, success(ep, described))]
+    let responses: Vec<(u16, str)> = [(ep.status, success(ep, described, options.version))]
     if !body.is_empty() { add_response(mut responses, 400, problem_response(400, "HttpValidationProblemDetails")) }
     for e in ep.errors {
         if error_status(e, options) is .Some(status) { add_response(mut responses, status, problem_response(status, "ProblemDetails")) }
@@ -228,7 +241,7 @@ priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Val
 }
 
 /// The success response: JSON for a typed result, text for `str`, nothing for `()`.
-priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>) -> str {
+priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>, version: Version) -> str {
     let reason: str = q(http.reason(ep.status))
     let schema: Option<std.json.Value> = match described {
         .Some(op) => field(op, "result"),
@@ -238,7 +251,13 @@ priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>) ->
         .None => if ep.status == 204 { "{\"description\":$reason}" } else { "{\"description\":$reason,\"content\":{\"application/json\":{\"schema\":{}}}}" },
         .Some(v) => {
             if v.is_null() || ep.status == 204 { return "{\"description\":$reason}" }
-            if field(v, "stream") is .Some(event) { return "{\"description\":$reason,\"content\":{\"text/event-stream\":{\"itemSchema\":${event_item(event.encode())}}}}" }
+            if field(v, "stream") is .Some(event) {
+                let item: str = event_item(event.encode())
+                return match version {
+                    .V3_2 => "{\"description\":$reason,\"content\":{\"text/event-stream\":{\"itemSchema\":$item}}}",
+                    .V3_1 => "{\"description\":$reason,\"content\":{\"text/event-stream\":{\"schema\":{\"type\":\"string\",\"description\":\"Server-Sent Events; x-itemSchema describes each event.\"},\"x-itemSchema\":$item}}}",
+                }
+            }
             let text: str = v.encode()
             let media: str = if text == "{\"type\":\"string\"}" { "text/plain" } else { "application/json" }
             "{\"description\":$reason,\"content\":{\"$media\":{\"schema\":$text}}}"
@@ -246,8 +265,8 @@ priv fn success(ep: http.EndpointContract, described: Option<std.json.Value>) ->
     }
 }
 
-/// One Server-Sent Events item whose `data` is JSON matching `schema`, as OpenAPI 3.2
-/// describes `text/event-stream`.
+/// One Server-Sent Events item whose `data` is JSON matching `schema`, as OpenAPI 3.2's
+/// `itemSchema` describes `text/event-stream`.
 priv fn event_item(schema: str) -> str {
     "{\"type\":\"object\",\"properties\":{\"data\":{\"type\":\"string\",\"contentMediaType\":\"application/json\",\"contentSchema\":$schema},\"event\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"retry\":{\"type\":\"integer\",\"minimum\":0}}}"
 }

@@ -15,7 +15,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.host` | `WithApp`, `serve` and `serve_parallel`, for several HTTP surfaces on one server and every core. |
 | `plasma.stack` | `serve_api_on` and `ApiOptions`: every default layer below in one fixed order, with secure defaults. |
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
-| `plasma.openapi` | OpenAPI 3.2 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
+| `plasma.openapi` | OpenAPI 3.2 or 3.1 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
 | `plasma.sse` | Typed Server-Sent Events results, an event log for `Last-Event-ID` resumption, and the `Streams` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 | `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
@@ -553,7 +553,7 @@ let document = plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()],
 
 - `Options.types` replaces a derived schema with a richer one, such as `NewTodo.json_schema()` from `@derive(plasma.validation.Validate)`, so the document shows the validation rules.
 
-The document is OpenAPI 3.2, and passes Redocly's validation of it. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
+The document is OpenAPI 3.2, as .NET 11's is, and passes Redocly's validation of it. Set `Options.version` to `.V3_1` for consumers that don't read 3.2 yet. As of late 2026 those include OpenAPI Generator, the JavaScript Swagger Parser (and swagger-cli and orval on top of it), openapi-typescript, oapi-codegen, Prism, Spectral, FastMCP, Azure API Management and springdoc. Swagger UI from 5.32, Scalar, Kiota and Redocly read 3.2. A 3.1 document is the same apart from its version string and stream routes, and Redocly validates it too. Rules written by hand in `impl Validate` are code, so they don't reach it. And a deriver only sees doc comments and attributes on the type it's attached to, so a type that only `@derive(plasma.openapi.Schemas)` describes has no descriptions, and a field renamed with `@std.Json(rename: ...)` keeps its Blood name.
 
 ## Event streams
 
@@ -581,7 +581,7 @@ let _ = todo_events(me.id()).publish(TodoEvent.Created { todo: todo.clone() }, "
 
 Events go through a `plasma.sse.EventLog`, provided once around `plasma.host.serve_parallel` with `plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {})`. Every thread reads the same log, so an event published while handling a request on one thread reaches streams open on all of them. The log numbers each stream's events from 1 and sends the number as the event's `id`. A client that reconnects with `Last-Event-ID` gets the events after it, from the last 256 it keeps per stream (`keep`). A stream sends what's new, then waits for the server's next turn, so serve with `http.ServeOptions.tick_ms` set to how soon events must arrive. The to-do example uses `.Some(50)`.
 
-`plasma.openapi` describes a stream's events with OpenAPI 3.2's `itemSchema`: each item has `data`, JSON with the event type's schema as its `contentSchema`, and `event`, `id` and `retry`. Blood's `@derive(http.Api)` records only the route's kind, so `@derive(plasma.openapi.Schemas)` reads the event type from the `plasma.sse.Stream<T>` the operation returns.
+`plasma.openapi` describes a stream's events with OpenAPI 3.2's `itemSchema`: each item has `data`, JSON with the event type's schema as its `contentSchema`, and `event`, `id` and `retry`. 3.1 has no `itemSchema`, so a 3.1 document lists a stream route as `text/event-stream` with a string `schema`, and puts the same item schema under `x-itemSchema`. Blood's `@derive(http.Api)` records only the route's kind, so `@derive(plasma.openapi.Schemas)` reads the event type from the `plasma.sse.Stream<T>` the operation returns.
 
 Streams don't use `http.SseHub`. Its frames have no `retry` field, and each hub belongs to one thread, so the stream writes its own frames as a pulled body instead. The MCP endpoint keeps its own SSE handling: its listen streams carry JSON-RPC messages for one connection rather than typed events for an audience, and it already fans out across threads with `mcp.http.Relay`. A stream of `mcp` notifications could use `plasma.sse` later, which would also give it `Last-Event-ID` resumption.
 

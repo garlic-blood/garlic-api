@@ -110,10 +110,11 @@ pub service Todos {
     fn metrics() -> http.Response
 }
 
-/// The OpenAPI 3.1 document: routes, schemas, and the security each route requires under
-/// [[authorization]].
-pub fn openapi() -> str fails { plasma.openapi.DocumentError } {
+/// The OpenAPI document at `version`: routes, schemas, and the security each route requires
+/// under [[authorization]].
+pub fn openapi(version: plasma.openapi.Version) -> str fails { plasma.openapi.DocumentError } {
     plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
+        version: version,
         info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
         security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
         authorization: .Some(authorization()),
