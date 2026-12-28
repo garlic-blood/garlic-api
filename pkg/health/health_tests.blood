@@ -1,0 +1,94 @@
+namespace plasma.health
+
+@derive(http.Api)
+pub service HealthTest {
+    @http.get(path: "/hello", public: true)
+    fn hello() -> str
+}
+
+priv layer HealthTestLive: HealthTest {
+    fn hello() -> str { "hi" }
+}
+
+/// Refuses every request without credentials, as `plasma.authz.Authorize` does.
+priv layer RequireToken: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.header("Authorization") is .None { return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(401)) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+/// The database the readiness check pings, which tests switch.
+priv service Db {
+    fn set(state: HealthStatus)
+    fn state() -> HealthStatus
+}
+
+priv layer Db.Switch: Db {
+    let current: std.sync.Mutex<HealthStatus> = std.sync.Mutex.new(HealthStatus.Healthy)
+    fn set(state: HealthStatus) { std.sync.Mutex.with<HealthStatus, ()>(current, |mut s: HealthStatus| { s = state }) }
+    fn state() -> HealthStatus { std.sync.Mutex.with<HealthStatus, HealthStatus>(current, |mut s: HealthStatus| -> HealthStatus { s }) }
+}
+
+priv layer DbChecks: HealthChecks needs { Db } {
+    fn check() -> Vec<CheckResult> {
+        let db: CheckResult = match Db.state() {
+            .Healthy => healthy("db"),
+            .Degraded => degraded("db", "replica lag 4 s"),
+            .Unhealthy => unhealthy("db", "connection refused on 10.0.0.5:5432"),
+        }
+        [healthy("cache"), db]
+    }
+}
+
+priv fn probe(srv: http.TestServer, req: http.TestReq) -> str needs { http.Exchange } {
+    let res: http.TestRes = srv.call(req)
+    let body: str = res.body_text() ?? "?"
+    "${res.status} ${res.header("Cache-Control") ?? "-"} $body"
+}
+
+test "liveness ignores dependencies, readiness fails with them, and probes need no credentials" {
+    provide {
+        Db.Switch, DbChecks,
+        HealthTestLive, HealthTest.Http.App, http.Exchange.FromApp, RequireToken, Health(HealthOptions {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert probe(srv, http.TestReq.get("/health/live")) == "200 no-store {\"status\":\"Healthy\"}"
+        assert probe(srv, http.TestReq.get("/health/ready")) == "200 no-store {\"status\":\"Healthy\"}"
+        Db.set(.Degraded)
+        assert probe(srv, http.TestReq.get("/health/ready")) == "200 no-store {\"status\":\"Degraded\"}"
+        Db.set(.Unhealthy)
+        // Without details, the description stays private.
+        assert probe(srv, http.TestReq.get("/health/ready?verbose=1")) == "503 no-store {\"status\":\"Unhealthy\"}"
+        assert probe(srv, http.TestReq.get("/health/live")) == "200 no-store {\"status\":\"Healthy\"}"
+        let head: http.TestRes = srv.call(http.TestReq.head("/health/ready"))
+        assert head.status == 503 && head.body.is_empty()
+        // Everything else still goes through the app's own checks.
+        assert srv.call(http.TestReq.get("/hello")).status == 401
+        assert srv.call(http.TestReq.post("/health/ready")).status == 401
+        assert srv.call(http.TestReq.get("/health/ready/x")).status == 401
+        assert probe(srv, http.TestReq.get("/hello").bearer("t")) == "200 - hi"
+    }
+}
+
+test "details list every check, and an empty path turns an endpoint off" {
+    let options: HealthOptions = HealthOptions { live_path: "", ready_path: "/ready", details: true }
+    provide {
+        Db.Switch, DbChecks,
+        HealthTestLive, HealthTest.Http.App, http.Exchange.FromApp, Health(options),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        Db.set(.Unhealthy)
+        assert probe(srv, http.TestReq.get("/ready")) == "503 no-store {\"status\":\"Unhealthy\",\"checks\":[{\"name\":\"cache\",\"status\":\"Healthy\"},{\"name\":\"db\",\"status\":\"Unhealthy\",\"description\":\"connection refused on 10.0.0.5:5432\"}]}"
+        assert srv.call(http.TestReq.get("/health/live")).status == 404
+        assert srv.call(http.TestReq.get("/health/ready")).status == 404
+    }
+}
+
+test "the worst check decides" {
+    assert overall([]) is .Healthy
+    assert overall([degraded("a", ""), healthy("b")]) is .Degraded
+    assert overall([unhealthy("a", ""), degraded("b", ""), healthy("c")]) is .Unhealthy
+    assert overall([healthy("c"), degraded("b", ""), unhealthy("a", "")]) is .Unhealthy
+}

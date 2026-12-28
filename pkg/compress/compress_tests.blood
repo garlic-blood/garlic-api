@@ -1,0 +1,128 @@
+namespace plasma.compress
+
+test "the acceptable coding with the highest q wins, gzip on a tie" {
+    assert negotiate("gzip") == .Some(.Gzip)
+    assert negotiate("GZIP;Q=1.0") == .Some(.Gzip)
+    assert negotiate("deflate, gzip;q=0.5") == .Some(.Deflate)
+    assert negotiate("deflate;q=0.8, gzip;q=0.79") == .Some(.Deflate)
+    assert negotiate("deflate;q=0.5, gzip;q=0.5") == .Some(.Gzip)
+    assert negotiate("*") == .Some(.Gzip)
+    // `*` stands only for codings the header doesn't name.
+    assert negotiate("gzip;q=0, *;q=0.1") == .Some(.Deflate)
+    assert negotiate("gzip;q=0.000, deflate;q=0") == .None
+    assert negotiate("identity") == .None
+    assert negotiate("br") == .None
+    assert negotiate("") == .None
+    // A malformed q refuses the coding rather than picking it.
+    assert negotiate("gzip;q=1.5") == .None
+    assert negotiate("gzip;q=abc, deflate;q=0.001") == .Some(.Deflate)
+}
+
+@derive(http.Api)
+pub service ZipTest {
+    @http.get(path: "/report", public: true)
+    fn report() -> http.Response
+
+    @http.get(path: "/small", public: true)
+    fn small() -> http.Response
+
+    @http.get(path: "/photo", public: true)
+    fn photo() -> http.Response
+
+    @http.get(path: "/raw", public: true)
+    fn raw() -> http.Response
+
+    @http.get(path: "/token", public: true)
+    fn token() -> http.Response
+
+    @http.get(path: "/unchanged", public: true)
+    fn unchanged() -> http.Response
+
+    @http.post(path: "/echo", public: true)
+    @http.raw_body(raw)
+    fn echo(raw: Vec<u8>) -> str
+}
+
+/// 3,000 bytes of JSON-ish text that compresses well.
+priv fn big_text() -> str {
+    let s: str = "["
+    for i in 0u64..150 {
+        if i > 0 { s.push(",") }
+        s.push("{\"id\":$i,\"ok\":1}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn json(move text: str) -> http.Response { http.Response.text(200, move text).with_content_type("application/json; charset=utf-8") }
+
+priv layer ZipTestLive: ZipTest {
+    fn report() -> http.Response { json(big_text()).with_header("ETag", "\"abc\"").with_header("Vary", "Origin") }
+    fn small() -> http.Response { json("{\"ok\":true}") }
+    fn photo() -> http.Response { http.Response.text(200, big_text()).with_content_type("image/png") }
+    fn raw() -> http.Response { json(big_text()).with_header("Cache-Control", "no-transform") }
+    fn token() -> http.Response { json(big_text()) }
+    fn unchanged() -> http.Response { http.Response.status(304).with_header("ETag", "\"abc\"") }
+    fn echo(raw: Vec<u8>) -> str { "${raw.len()}:${std.text.from_utf8_lossy(raw[..std.num.min(raw.len(), 12)])}" }
+}
+
+priv fn get(srv: http.TestServer, path: str, accept: str) -> http.TestRes needs { http.Exchange } {
+    let req: http.TestReq = http.TestReq.get(path)
+    srv.call(if accept.is_empty() { req } else { req.header("Accept-Encoding", accept) })
+}
+
+/// `Content-Encoding`, `Vary` and `ETag` of `res`, `-` for each one missing.
+priv fn heads(res: http.TestRes) -> str {
+    "${res.header("Content-Encoding") ?? "-"} | ${res.header("Vary") ?? "-"} | ${res.header("ETag") ?? "-"}"
+}
+
+test "compressible answers are compressed for clients that accept it, and decode to the same bytes" {
+    let options: CompressionOptions = CompressionOptions { exclude_paths: ["/token"] }
+    provide { ZipTestLive, ZipTest.Http.App, http.Exchange.FromApp, ResponseCompression(options) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let gz: http.TestRes = get(srv, "/report", "br, gzip")
+        assert gz.status == 200
+        assert heads(gz) == "gzip | Origin, Accept-Encoding | W/\"abc\""
+        assert gz.body.len() < big_text().len() / 4
+        assert std.text.from_utf8(http.decode_content("gzip", gz.body, 1_000_000)?)? == big_text()
+        let zl: http.TestRes = get(srv, "/report", "deflate")
+        assert heads(zl) == "deflate | Origin, Accept-Encoding | W/\"abc\""
+        assert std.text.from_utf8(http.decode_content("deflate", zl.body, 1_000_000)?)? == big_text()
+        // A client that accepts nothing gets the original, still marked as varying.
+        let plain: http.TestRes = get(srv, "/report", "")
+        assert heads(plain) == "- | Origin, Accept-Encoding | \"abc\""
+        assert plain.body_text()? == big_text()
+        assert heads(get(srv, "/small", "gzip")) == "- | Accept-Encoding | -"
+        assert heads(get(srv, "/photo", "gzip")) == "- | - | -"
+        assert heads(get(srv, "/raw", "gzip")) == "- | Accept-Encoding | -"
+        assert heads(get(srv, "/token", "gzip")) == "- | - | -"
+        let head: http.TestRes = srv.call(http.TestReq.head("/report").header("Accept-Encoding", "gzip"))
+        assert head.header("Content-Encoding") is .None
+        // A 304 carries the weak tag a compressed 200 had, so the client's stored tag matches.
+        assert heads(get(srv, "/unchanged", "gzip")) == "- | - | W/\"abc\""
+        assert heads(get(srv, "/unchanged", "")) == "- | - | \"abc\""
+    }
+}
+
+priv fn post(srv: http.TestServer, encoding: str, body: [u8]) -> http.TestRes needs { http.Exchange } {
+    srv.call(http.TestReq.post("/echo").header("Content-Encoding", encoding).body_bytes(body))
+}
+
+test "request bodies are decoded before the handler, and a zip bomb is refused" {
+    let text: str = big_text()
+    let gz: Vec<u8> = std.compress.gzip.compress(std.bytes.of_str(text))
+    let zl: Vec<u8> = std.compress.deflate.deflate_zlib_level(std.bytes.of_str(text), 6)
+    let zeros: Vec<u8> = Vec.filled<u8>(2_000_000, 0)
+    let bomb: Vec<u8> = std.compress.gzip.compress(zeros)
+    provide { ZipTestLive, ZipTest.Http.App, http.Exchange.FromApp, RequestDecompression(DecompressionOptions { max_bytes: 1_000_000 }) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert post(srv, "gzip", gz).body_text()? == "${text.len()}:[{\"id\":0,\"ok"
+        assert post(srv, "Deflate", zl).body_text()? == "${text.len()}:[{\"id\":0,\"ok"
+        assert srv.call(http.TestReq.post("/echo").body_text("plain")).body_text()? == "5:plain"
+        assert bomb.len() < 10_000
+        let refused: http.TestRes = post(srv, "gzip", bomb)
+        assert refused.status == 413 && refused.content_type() == .Some("application/problem+json")
+        assert post(srv, "gzip", std.bytes.of_str("not gzip at all")).status == 400
+        assert post(srv, "br", gz).status == 415
+    }
+}

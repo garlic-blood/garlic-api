@@ -53,3 +53,64 @@ test "each rule records the violation its Errors method would" {
 test "the JSON Schema states the same rules" {
     assert Draft.json_schema() == r##"{"type":"object","description":"A to-do to create.","properties":{"title":{"type":"string","minLength":1,"maxLength":10},"tags":{"type":"array","items":{"type":"string","minLength":1,"maxLength":3},"maxItems":2},"link":{"type":"string","format":"uri"},"owner":{"anyOf":[{"type":"string","format":"email"},{"type":"null"}]},"priority":{"type":"integer","minimum":1,"maximum":5},"level":{"type":"string","enum":["low","high"]},"due":{"type":"string","minLength":1}},"required":["title","due"]}"##
 }
+
+@derive(std.Json, Validate)
+pub struct Address {
+    @plasma.validation.Validate(required: true)
+    pub city: str = "",
+    @plasma.validation.Validate(max_length: 5)
+    pub zip: str = "",
+}
+
+@derive(std.Json, Validate)
+pub struct Line {
+    @plasma.validation.Validate(required: true)
+    pub sku: str = "",
+    @plasma.validation.Validate(min: 1, max: 99)
+    pub qty: i64 = 1,
+}
+
+/// A struct without rules: the derive leaves it alone.
+@derive(std.Json)
+pub struct Note {
+    pub text: str = "",
+}
+
+@derive(std.Json, Validate)
+pub struct Order {
+    @plasma.validation.Validate(required: true)
+    pub name: str = "",
+    pub address: Address = Address {},
+    pub billing: Option<Address> = .None,
+    pub lines: Vec<Line> = [],
+    pub note: Note = Note {},
+}
+
+priv fn order_problems(o: Order) -> Vec<Violation> {
+    let e: Errors = Errors.new()
+    o.validate(mut e)
+    e.violations()
+}
+
+test "fields whose types derive Validate are validated under their own paths" {
+    let got: Vec<Violation> = order_problems(Order {
+        address: Address { city: "", zip: "123456" },
+        billing: .Some(Address { city: "Paris", zip: "" }),
+        lines: [Line { sku: "a" }, Line { sku: "", qty: 100 }],
+        note: Note { text: "" },
+    })
+    assert got == [
+        Violation { field: "name", rule: .Required },
+        Violation { field: "address.city", rule: .Required },
+        Violation { field: "address.zip", rule: .MaxLength { max: 5 } },
+        Violation { field: "lines[1].sku", rule: .Required },
+        Violation { field: "lines[1].qty", rule: .Range { min: 1, max: 99 } },
+    ]
+    // An optional object is checked only when present.
+    assert order_problems(Order { name: "n", address: Address { city: "Oslo" }, billing: .Some(Address {}) }) == [Violation { field: "billing.city", rule: .Required }]
+    assert order_problems(Order { name: "n", address: Address { city: "Oslo" } }) == []
+}
+
+test "nested types appear in the schema as references" {
+    assert Order.json_schema() == r##"{"type":"object","properties":{"name":{"type":"string","minLength":1},"address":{"$ref":"#/components/schemas/Address"},"billing":{"anyOf":[{"$ref":"#/components/schemas/Address"},{"type":"null"}]},"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"note":{"$ref":"#/components/schemas/Note"}},"required":["name"]}"##
+}

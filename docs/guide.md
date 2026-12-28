@@ -109,7 +109,7 @@ The derive turns the attributes into the type's JSON Schema, `NewTodo.json_schem
 | `one_of: "low\|high"` | text | `[AllowedValues]` |
 | `items_required`, `items_min_length`, `items_max_length` | lists of text, per item | rules on each element |
 
-The derive refuses a rule on the wrong type, such as `max_length` on a number. Each rule records the same violation, and so the same message, as the `Errors` method of the same name. The type must derive `std.Json`, because values are checked in their JSON form. Fields whose type is another struct aren't checked; for those, and for rules across fields, write `impl Validate` by hand.
+The derive refuses a rule on the wrong type, such as `max_length` on a number. Each rule records the same violation, and so the same message, as the `Errors` method of the same name. The type must derive `std.Json`, because values are checked in their JSON form. A field whose type also implements `Validate`, on its own, in an `Option` or in a `Vec`, is validated too, as .NET 10 validates nested objects, and its violations carry paths such as `address.city` and `lines[1].qty`. Its schema is a `$ref` to that type. A field whose type doesn't implement `Validate` isn't checked. For rules across fields, write `impl Validate` by hand.
 
 By hand, a type lists its rules in `validate`. Each helper is named after the DataAnnotations attribute it replaces:
 
@@ -144,6 +144,28 @@ e.check()?
 ```
 
 Messages come from the `plasma.validation.Messages` service. Provide `plasma.validation.Messages.English`, or a layer of your own to translate them; `plasma.validation.english_message` gives the English text for rules you don't translate.
+
+## Uploads
+
+`plasma.forms` reads `multipart/form-data` bodies, .NET's `IFormFile` and `IFormCollection`. Take the request and call `plasma.forms.read`:
+
+```rust
+@http.post(path: "/avatars", max_body: 2_097_152)
+@http.request(req)
+fn upload(req: http.Request) -> Avatar fails { http.Answered }
+
+fn upload(req: http.Request) -> Avatar fails { http.Answered } {
+    let form: plasma.forms.MultipartForm = plasma.forms.read(req)?
+    let .Some(photo) = form.file("photo") else { fail plasma.forms.missing("photo") }
+    ...
+}
+```
+
+`form.field(name)` and `form.field_values(name)` read text fields, and `form.file(name)` and `form.files` read `plasma.forms.FormFile`s, each with `name`, `file_name`, `content_type` and `data`. `file_name` loses any directory part a client sends, but stays untrusted, like `content_type`. The route's body limit caps the whole upload, and `plasma.forms.Limits` caps what's inside it, as .NET's `FormOptions` does: 128 parts, 16 files, 8 MiB per file, 64 KiB per text field and 16 KiB of headers per part. A body that isn't `multipart/form-data` gets `415`, one past a limit `413`, and a malformed one `400`, all as problems. The whole upload is held in memory. The OpenAPI document doesn't describe multipart bodies yet.
+
+## Error answers
+
+`plasma.results.Problems(plasma.results.ProblemOptions {})` is the one place that shapes every `4xx` and `5xx` answer, .NET's `AddProblemDetails` with `UseStatusCodePages`. A bodiless or plain-text error answer, such as the router's `404` and `405`, becomes an RFC 9457 problem for its status, and keeps its headers. Every problem gets `instance`, the request's path, and `traceId`, the trace id of its `traceparent`, which matches the request's log line and span. A `plasma.results.ProblemExtensions` layer adds members of the app's own, as .NET's `CustomizeProblemDetails` does. Members a problem already has, such as a validation problem's `errors`, are kept. Answers with JSON or HTML bodies pass through. Provide it after `Authorize` and the rate limits, so their refusals are shaped too.
 
 ## Authentication and authorization
 
@@ -242,7 +264,7 @@ The example keys each to-do on the caller's `id()` to keep each person's to-dos 
 
 ## Hardening
 
-- `plasma.harden.Cors(config)` answers preflights and adds CORS headers to every answer, including refusals. It grants nothing until `allow_origins` lists an origin, and it never reflects `*` together with credentials.
+- `plasma.harden.Cors(config)` answers preflights and adds CORS headers to every answer, including refusals. It grants nothing until `allow_origins` lists an origin, and it never reflects `*` together with credentials. For a policy per endpoint, or exposed response headers, use `CorsPolicies` (below).
 - `plasma.harden.SecurityHeaders(policy)` adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` to every answer that doesn't set them, `404`s included. Set `strict_transport_security` when the API is served over HTTPS.
 - `http` already limits request heads to 8 KiB and bodies to 1 MiB, and `@http.post(..., max_body: N)` sets a tighter limit per route.
 
@@ -271,8 +293,43 @@ plasma.harden.RateLimitOptions {
 ```
 
 - `plasma.harden.RateLimitStore.Memory(options)` keeps the counters. It is shareable: provide it once around `plasma.host.serve_parallel`, so every thread counts against the same limits rather than each thread allowing the full limit.
-- `plasma.harden.RateLimit(contract, options)` counts each request against the global policy, routed or not, and its endpoint's policies, on Blood's `ratelimit` token buckets. A policy allows `permits` at once and one more every `window_ms / permits`. It counts by client address (IPv6 by `/64`) or by authenticated caller. When a policy has nothing left it answers `429` with `Retry-After` set to the whole seconds until it admits the request again. `http.CorsConfig` can't expose response headers yet, so browser scripts see the `429` but not its `Retry-After`.
+- `plasma.harden.RateLimit(contract, options)` counts each request against the global policy, routed or not, and its endpoint's policies, on Blood's `ratelimit` token buckets. A policy allows `permits` at once and one more every `window_ms / permits`. It counts by client address (IPv6 by `/64`) or by authenticated caller. When a policy has nothing left it answers `429` with `Retry-After` set to the whole seconds until it admits the request again. Browser scripts can read `Retry-After` only when a `CorsPolicies` policy exposes it.
 - `plasma.harden.RequestTimeouts(contract, plasma.harden.TimeoutOptions { rules: [plasma.harden.timeout("export", 5_000)] })` answers `504` when the time from the request head arriving to the handler returning passes its endpoint's timeout. Handlers can't be cancelled, so a slow handler finishes its work and only its reply is dropped. Streamed answers are left alone once they start.
+
+### CORS per endpoint
+
+`plasma.harden.CorsPolicies(contract, options)` replaces `Cors` when endpoints need different policies, .NET's `AddPolicy`, `RequireCors` and `DisableCors`. Rules name endpoints by operation or group, as rate-limit rules do. A preflight gets the policy of the endpoint it asks about, by path and `Access-Control-Request-Method`. Each policy can list `expose_headers`, .NET's `WithExposedHeaders`, so scripts can read `Retry-After`, `Location` or `ETag`:
+
+```rust
+plasma.harden.CorsOptions {
+    policies: [
+        plasma.harden.CorsPolicy { name: "app", config: http.CorsConfig { allow_origins: ["https://app.example.com"] }, expose_headers: ["Retry-After", "Location"] },
+        plasma.harden.CorsPolicy { name: "open", config: http.CorsConfig { allow_origins: ["*"], allow_methods: "GET" } },
+    ],
+    rules: [plasma.harden.cors_group("/api/public", "open"), plasma.harden.no_cors("stats")],
+    default: "app",
+}
+```
+
+### Endpoint filters
+
+`plasma.harden.Filters(contract, rules)` runs named filters around chosen handlers, .NET's `AddEndpointFilter`. One `plasma.harden.EndpointFilters` layer holds the app's filters: `before` sees the request, body included, and may answer in the handler's place, and `after` may change the answer. `plasma.harden.filter("create", "audit")` attaches a filter to an operation, and `filter_group("/api/admin", "audit")` to a group. Group filters run before an operation's own, shorter groups first, and `after` runs in reverse. A rule naming a filter `names()` doesn't list stops the server from starting.
+
+## Operations
+
+### Request logs and traces
+
+`plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. Metrics aren't recorded yet.
+
+### Health checks
+
+`plasma.health.Health(plasma.health.HealthOptions {})` answers `/health/live` and `/health/ready` from the request head, before authentication and routing, .NET's `MapHealthChecks`. Liveness answers `200` while the process serves. Readiness runs the app's `plasma.health.HealthChecks` and answers `503` when one is unhealthy, `200` when all are healthy or degraded. Bodies are `{"status":"Healthy"}` and its peers, and `details: true` adds each check's name, status and description. Provide it after `Authorize` and the rate limits, so probes need no credentials and aren't counted.
+
+### Compression
+
+`plasma.compress.ResponseCompression(plasma.compress.CompressionOptions {})` gzips or deflates answers of compressible types over 1 KiB for clients that accept it, adds `Vary: Accept-Encoding`, and makes a compressed answer's `ETag` weak. Provide it outside `OutputCache` and `ConditionalRequests`, so cached answers are compressed on the way out. Brotli isn't offered, because Blood has no Brotli encoder. Compressing secrets next to text an attacker controls, over TLS, leaks them through sizes (BREACH), which is why .NET turns compression off for HTTPS by default. List such endpoints in `exclude_paths`.
+
+`plasma.compress.RequestDecompression(plasma.compress.DecompressionOptions {})` decodes `gzip`, `deflate` and `zstd` request bodies before the handler, up to `max_bytes` (10 MiB) decoded, so a small zip bomb gets `413`.
 
 ## Caching
 
@@ -522,4 +579,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Multiple authentication schemes on one API and Server-Sent Events results come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+Multiple authentication schemes on one API, Server-Sent Events results, API versioning, configuration binding and metrics come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

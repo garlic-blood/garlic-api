@@ -18,8 +18,10 @@
 /// [[Rule]]s, and so the same messages, as the [[Errors]] methods of the same names.
 ///
 /// The type must also derive `std.Json`: values are checked in their JSON form. Rules apply to the
-/// type's own fields and the items of its lists; a field whose type is another struct is not
-/// checked, so write `impl Validate` by hand and call [[Errors.nested]] when one needs to be.
+/// type's own fields and the items of its lists. A field whose type also implements [[Validate]],
+/// directly, in an `Option` or in a `Vec`, is validated too, as .NET 10 validates nested objects:
+/// its violations are recorded under paths such as `address.city` and `lines[2].sku`. A field
+/// whose type doesn't implement it isn't checked.
 namespace plasma.validation
 
 /// The keys `@plasma.validation.Validate(...)` takes on a field.
@@ -77,13 +79,57 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
         member: "",
         args: [std.meta.read_arg(value), std.meta.read_arg(text), std.meta.inout_arg(errors)],
     })
+    let body: std.meta.Expr = with_nested(s, mut b, fields, value, errors, call)?
     let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
     let schema_body: std.meta.Expr = std.meta.str_lit(mut b, schema)
     let items: Vec<std.meta.Item> = [
-        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [std.meta.ImplFn { name: "validate", overflow: .Default, body: call }] },
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [std.meta.ImplFn { name: "validate", overflow: .Default, body }] },
         std.meta.Item.Fn { name: "${info.name}.json_schema", params: [], return_type: str_ty, needs: [], overflow: .Default, body: schema_body },
     ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+/// `check` followed by a call validating each field whose type implements [[Validate]]:
+/// [[Errors.nested]] for a value, [[Errors.nested_option]] for an `Option` and [[Errors.each]]
+/// for a `Vec`.
+priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std.meta.Field>, value: std.meta.Expr, errors: std.meta.Expr, check: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let calls: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.private { continue }
+        let (helper, inner): (str, std.meta.Ty) = if std.meta.has_impl(s, f.ty) {
+            ("plasma.validation.Errors.nested", f.ty)
+        } else {
+            match wrapped(s, f.ty) {
+                .Some((wrapper, arg)) => {
+                    if !std.meta.has_impl(s, arg) { continue }
+                    (if wrapper == "std.Option" { "plasma.validation.Errors.nested_option" } else { "plasma.validation.Errors.each" }, arg)
+                },
+                .None => continue,
+            }
+        }
+        let callee: std.meta.Def = std.meta.declared_use(s, helper)?
+        let name: std.meta.Expr = std.meta.str_lit(mut b, f.name)
+        let field: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: f.name.clone(), base: value })
+        calls.push(std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee,
+            type_args: [inner],
+            has_member: false,
+            member: "",
+            args: [std.meta.inout_arg(errors), std.meta.read_arg(name), std.meta.read_arg(field)],
+        }))
+    }
+    if calls.is_empty() { return check }
+    let tail: std.meta.Expr = calls.pop() ?? check
+    let stmts: Vec<std.meta.Expr> = [check]
+    for c in calls { stmts.push(c) }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
+}
+
+/// The path of `t`'s type when it is `std.Option<A>` or `std.Vec<A>`, with `A`.
+priv fn wrapped(s: std.meta.Schema, t: std.meta.Ty) -> Option<(str, std.meta.Ty)> {
+    let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
+    let path: str = std.meta.def_info(s, def).path
+    if (path == "std.Option" || path == "std.Vec") && args.len() == 1 { .Some((path, args[0])) } else { .None }
 }
 
 priv fn object_schema(s: std.meta.Schema, fields: Vec<std.meta.Field>, doc: str) -> str fails { std.meta.Refused } {

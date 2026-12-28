@@ -1,0 +1,290 @@
+/// `multipart/form-data` request bodies (RFC 7578), .NET's `IFormFile` and `IFormCollection`.
+/// Bind the body with `@http.request(req)` and read it with [[read]], or take
+/// `@http.raw_body(raw)` and the `Content-Type` header and call [[parse]]:
+///
+///     @http.post(path: "/avatars", max_body: 2_097_152)
+///     @http.request(req)
+///     fn upload(req: http.Request) -> Avatar fails { http.Answered }
+///
+///     fn upload(req: http.Request) -> Avatar fails { http.Answered } {
+///         let form: plasma.forms.MultipartForm = plasma.forms.read(req)?
+///         let .Some(photo) = form.file("photo") else { fail plasma.forms.missing("photo") }
+///         ...
+///     }
+///
+/// The route's `max_body` caps the whole body; [[Limits]] caps parts, files and fields inside
+/// it, as .NET's `FormOptions` does. Everything is held in memory.
+namespace plasma.forms
+
+/// One uploaded file: .NET's `IFormFile`.
+@derive(Eq, Show)
+pub struct FormFile {
+    /// The form field it was sent under (`IFormFile.Name`).
+    pub name: str,
+    /// The file name the client gave, without any directory part, so it can't name a path
+    /// outside wherever the app stores it. Still untrusted: don't use it as a path as is.
+    pub file_name: str,
+    /// The part's `Content-Type`, `application/octet-stream` when it has none. Untrusted, like
+    /// the file name: check the bytes when it matters.
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+/// A parsed `multipart/form-data` body: text fields and files, each in the order sent. A name
+/// sent more than once appears once per value.
+@derive(Eq, Show)
+pub struct MultipartForm {
+    pub fields: Vec<(str, str)>,
+    pub files: Vec<FormFile>,
+}
+
+/// The first value of text field `name`.
+pub fn MultipartForm.field(form: MultipartForm, name: str) -> Option<str> {
+    for f in form.fields {
+        if f.0 == name { return .Some(f.1.clone()) }
+    }
+    .None
+}
+
+/// Every value of text field `name`.
+pub fn MultipartForm.field_values(form: MultipartForm, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in form.fields {
+        if f.0 == name { out.push(f.1.clone()) }
+    }
+    out
+}
+
+/// The index in `form.files` of the first file sent under `name` (`IFormFileCollection.GetFile`).
+pub fn MultipartForm.file_index(form: MultipartForm, name: str) -> Option<u64> {
+    for i in 0u64..form.files.len() {
+        if form.files[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The first file sent under `name`, copied out of the form.
+pub fn MultipartForm.file(form: MultipartForm, name: str) -> Option<FormFile> {
+    match form.file_index(name) {
+        .Some(i) => .Some(form.files[i].clone()),
+        .None => .None,
+    }
+}
+
+/// Caps on what one body may hold, .NET's `FormOptions`. The route's `max_bytes` caps the
+/// body as a whole.
+@derive(Copy)
+pub struct Limits {
+    /// Parts of any kind (`ValueCountLimit` plus files).
+    pub max_parts: u64 = 128,
+    /// Parts with a file name.
+    pub max_files: u64 = 16,
+    /// Bytes in one file (`MultipartBodyLengthLimit`, per file).
+    pub max_file_bytes: u64 = 8_388_608,
+    /// Bytes in one text field (`ValueLengthLimit`).
+    pub max_field_bytes: u64 = 65_536,
+    /// Bytes in one part's header block (`MultipartHeadersLengthLimit`).
+    pub max_header_bytes: u64 = 16_384,
+}
+
+/// Why a body isn't an acceptable form, with the status it answers: `415` when it isn't
+/// `multipart/form-data`, `413` when it breaks a [[Limits]] cap, `400` when it is malformed.
+@derive(Eq, Show)
+pub struct FormError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// The longest boundary RFC 2046 allows.
+priv const MAX_BOUNDARY: u64 = 70
+
+/// The form in `body`, sent with `content_type`.
+pub fn parse(content_type: str, body: [u8], limits: Limits = Limits {}) -> MultipartForm fails { FormError } {
+    let boundary: str = boundary_of(content_type)?
+    let d: Vec<u8> = std.bytes.of_str("--$boundary")
+    // The first delimiter starts the body or follows a preamble's line break.
+    let first: u64 = if std.bytes.starts_with(body, d) && ends_delimiter(body, d.len()) { 0 } else {
+        let found: u64 = find_delimiter(body, 0, d)
+        if found == body.len() { fail malformed("the body has no opening boundary") }
+        found + 2
+    }
+    let form: MultipartForm = MultipartForm { fields: [], files: [] }
+    let parts: u64 = 0
+    let pos: u64 = first + d.len()
+    loop {
+        if pos + 2 <= body.len() && body[pos] == 45 && body[pos + 1] == 45 { return form }
+        // Transport padding may follow a delimiter before its line break.
+        while pos < body.len() && (body[pos] == 32 || body[pos] == 9) { pos += 1 }
+        if pos + 2 > body.len() || body[pos] != 13 || body[pos + 1] != 10 { fail malformed("a boundary isn't followed by a line break") }
+        let start: u64 = pos + 2
+        let next: u64 = find_delimiter(body, start, d)
+        if next == body.len() { fail malformed("the body ends before its closing boundary") }
+        parts += 1
+        if parts > limits.max_parts { fail too_large("the form has more than ${limits.max_parts} parts") }
+        add_part(mut form, body[start..next], limits)?
+        pos = next + 2 + d.len()
+    }
+}
+
+/// The offset of the next `CRLF delim` at or after `from`, or `body.len()`.
+priv fn find_delimiter(body: [u8], from: u64, d: [u8]) -> u64 {
+    let at: u64 = from
+    while at < body.len() {
+        let found: u64 = std.bytes.find(body, at, body.len(), b"\r\n")
+        if found == body.len() { return body.len() }
+        let end: u64 = found + 2 + d.len()
+        if end <= body.len() && std.bytes.eq(body[found + 2..end], d) && ends_delimiter(body, end) { return found }
+        at = found + 1
+    }
+    body.len()
+}
+
+/// Whether what follows a boundary at `end` completes a delimiter line (RFC 2046): `--`, or
+/// optional spaces and tabs then a line break. Otherwise the bytes only start like a boundary,
+/// as `--XyZZ` does for boundary `XyZ`, and stay content.
+priv fn ends_delimiter(body: [u8], end: u64) -> bool {
+    if end + 2 <= body.len() && body[end] == 45 && body[end + 1] == 45 { return true }
+    let i: u64 = end
+    while i < body.len() && (body[i] == 32 || body[i] == 9) { i += 1 }
+    i + 2 <= body.len() && body[i] == 13 && body[i + 1] == 10
+}
+
+/// Adds the part `raw` (its headers, a blank line, its content) to `form`.
+priv fn add_part(mut form: MultipartForm, raw: [u8], limits: Limits) fails { FormError } {
+    // A part may have no headers, so its blank line starts it.
+    let header_end: u64 = if std.bytes.starts_with(raw, b"\r\n") { 0 } else { std.bytes.find(raw, 0, raw.len(), b"\r\n\r\n") }
+    if header_end == raw.len() {
+        if raw.len() > limits.max_header_bytes { fail too_large("a part's headers are longer than ${limits.max_header_bytes} bytes") }
+        fail malformed("a part's headers don't end with a blank line")
+    }
+    if header_end > limits.max_header_bytes { fail too_large("a part's headers are longer than ${limits.max_header_bytes} bytes") }
+    let content_start: u64 = if header_end == 0 { 2 } else { header_end + 4 }
+    let headers: str = std.text.from_utf8_slice(raw[..header_end]) catch { std.Malformed { .. } => fail malformed("a part's headers aren't UTF-8") }
+    let content: [u8] = raw[content_start..]
+    let disposition: str = ""
+    let content_type: str = ""
+    for line in headers.split("\r\n") {
+        if line.is_empty() { continue }
+        let colon: u64 = line.find(":") ?? line.len()
+        if colon == line.len() { fail malformed("a part header has no colon") }
+        let name: str = line[..colon].trim().ascii_lower_str()
+        let value: str = line[colon + 1..].trim()
+        if name == "content-disposition" { disposition = value } else if name == "content-type" { content_type = value }
+    }
+    if disposition.is_empty() { fail malformed("a part has no Content-Disposition") }
+    let params: Vec<str> = split_unquoted(disposition, 59)
+    if !std.text.eq_ignore_ascii_case(params[0].trim(), "form-data") { fail malformed("a part's Content-Disposition isn't form-data") }
+    let field: Option<str> = param(params, "name")
+    let .Some(name) = field else { fail malformed("a part has no field name") }
+    let file_name: str = param(params, "filename") ?? ""
+    if file_name.is_empty() {
+        if content.len() > limits.max_field_bytes { fail too_large("field '$name' is longer than ${limits.max_field_bytes} bytes") }
+        let text: str = std.text.from_utf8_slice(content) catch { std.Malformed { .. } => fail malformed("field '$name' isn't UTF-8") }
+        form.fields.push((name, text))
+        return
+    }
+    if form.files.len() >= limits.max_files { fail too_large("the form has more than ${limits.max_files} files") }
+    if content.len() > limits.max_file_bytes { fail too_large("file '$name' is larger than ${limits.max_file_bytes} bytes") }
+    form.files.push(FormFile {
+        name,
+        file_name: base_name(file_name),
+        content_type: if content_type.is_empty() { "application/octet-stream" } else { content_type },
+        data: std.slice.to_vec(content),
+    })
+}
+
+/// The `boundary` parameter of a `multipart/form-data` media type.
+priv fn boundary_of(content_type: str) -> str fails { FormError } {
+    let params: Vec<str> = split_unquoted(content_type, 59)
+    if !std.text.eq_ignore_ascii_case(params[0].trim(), "multipart/form-data") {
+        fail FormError { status: 415, message: "the body must be multipart/form-data" }
+    }
+    let b: str = param(params, "boundary") ?? ""
+    if b.is_empty() || b.len() > MAX_BOUNDARY { fail malformed("the Content-Type has no valid boundary") }
+    b
+}
+
+/// The value of parameter `key` in `params`, the `;`-separated pieces of a header value,
+/// unquoted. Keys match without regard to case.
+priv fn param(params: Vec<str>, key: str) -> Option<str> {
+    for i in 1u64..params.len() {
+        let p: str = params[i].trim()
+        let eq: u64 = p.find("=") ?? p.len()
+        if eq == p.len() { continue }
+        if std.text.eq_ignore_ascii_case(p[..eq].trim(), key) { return .Some(unquote(p[eq + 1..].trim())) }
+    }
+    .None
+}
+
+/// `path`'s last segment after `/` or `\`, which browsers on any system may send.
+priv fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0u64..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47 || b == 92 { start = i + 1 }
+    }
+    let name: str = path[start..].clone()
+    if name == "." || name == ".." { "" } else { name }
+}
+
+/// `s` split at byte `sep` where it isn't inside a quoted string.
+priv fn split_unquoted(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quoted && b == 92 {
+            i += 2
+            continue
+        }
+        if b == 34 {
+            quoted = !quoted
+        } else if b == sep && !quoted {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(s[std.num.min(start, s.len())..].clone())
+    parts
+}
+
+/// A token or quoted string, without its quotes and escapes.
+priv fn unquote(s: str) -> str {
+    if s.len() < 2 || s.byte(0) != 34 || s.byte(s.len() - 1) != 34 { return s.clone() }
+    let out: str = ""
+    let i: u64 = 1
+    while i < s.len() - 1 {
+        if s.byte(i) == 92 && i + 1 < s.len() - 1 { i += 1 }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn malformed(message: str) -> FormError { FormError { status: 400, message: message.clone() } }
+
+priv fn too_large(message: str) -> FormError { FormError { status: 413, message: message.clone() } }
+
+/// The form in `req`'s body, or an RFC 9457 problem answer saying what is wrong with it.
+pub fn read(req: http.Request, limits: Limits = Limits {}) -> MultipartForm fails { http.Answered } {
+    let content_type: str = req.header("Content-Type") ?? ""
+    let parsed: Result<MultipartForm, FormError> = try parse(content_type, req.body_bytes(), limits)
+    match move parsed {
+        .Ok(form) => form,
+        .Err(e) => fail http.Answered { answer: problem(e.status, e.message) },
+    }
+}
+
+/// A `400` problem saying the form lacks field `name`, for a required field or file.
+pub fn missing(name: str) -> http.Answered {
+    http.Answered { answer: problem(400, "the form has no '$name'") }
+}
+
+priv fn problem(status: u16, detail: str) -> http.Response {
+    let p: http.ProblemDetails = http.ProblemDetails.from_status(status)
+    p.detail = detail.clone()
+    http.Response.problem_json(status, p)
+}

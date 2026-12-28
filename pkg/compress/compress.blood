@@ -1,0 +1,216 @@
+/// [[ResponseCompression]] and [[RequestDecompression]], .NET's `UseResponseCompression` and
+/// `UseRequestDecompression`, using the gzip and deflate encoders and decoders in `std`. Brotli
+/// isn't offered: Blood can decode it, but has no encoder.
+///
+/// Compressing a response that mixes a secret with text an attacker controls, over TLS, lets
+/// the attacker learn the secret from response sizes (BREACH). .NET turns compression off for
+/// HTTPS by default for this reason. A JSON API that echoes request input next to tokens should
+/// leave such endpoints out with [[CompressionOptions.exclude_paths]], or not compress.
+namespace plasma.compress
+
+/// A content coding plasma can produce.
+@derive(Copy, Eq, Show)
+pub enum Coding { Gzip, Deflate }
+
+pub fn Coding.token(c: Coding) -> str {
+    match c {
+        .Gzip => "gzip",
+        .Deflate => "deflate",
+    }
+}
+
+/// What [[ResponseCompression]] compresses.
+pub struct CompressionOptions {
+    /// Bodies shorter than this go out as they are: compressing them saves little and costs CPU.
+    pub min_bytes: u64 = 1024,
+    /// 1 (fastest) to 9 (smallest). .NET's `CompressionLevel.Fastest` is about 1, `Optimal` 6.
+    pub level: u8 = 4,
+    /// Media types to compress, matched against the type before any `;`. One ending in `/`
+    /// matches every type it starts, as `text/` does.
+    pub mime_types: Vec<str> = ["application/json", "application/problem+json", "text/", "application/xml", "application/javascript", "image/svg+xml"],
+    /// Route patterns or paths never compressed, for endpoints with BREACH exposure.
+    pub exclude_paths: Vec<str> = [],
+}
+
+/// Compresses answers when the client accepts gzip or deflate, preferring gzip at equal `q`.
+/// Only replies are compressed: streams, pipes and upgrades pass through, and so do answers to
+/// `HEAD`, answers with no body, a `Content-Encoding` already, or `Cache-Control: no-transform`.
+/// Every answer of a compressible type gets `Vary: Accept-Encoding`, so caches keep the two
+/// forms apart.
+///
+/// A compressed answer's strong `ETag` becomes weak (`W/"…"`), since its bytes differ from the
+/// uncompressed ones. A `304` to a client that accepts gzip or deflate gets the weak form too,
+/// so it matches the tag the client stored. `plasma.cache.ConditionalRequests` compares tags
+/// weakly, so either form revalidates.
+///
+/// Provide it outside `plasma.cache.OutputCache` and `ConditionalRequests` (later in the
+/// `provide` list), so cached answers are kept uncompressed and compressed on the way out.
+pub layer ResponseCompression(options: CompressionOptions): http.Exchange needs { http.Exchange } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => http.Outcome.Reply(compress_reply(options, req, move res)),
+            other => other,
+        }
+    }
+    ..
+}
+
+/// `res` as it should go to the client that sent `req` under `options`.
+pub fn compress_reply(options: CompressionOptions, req: http.Request, move res: http.Response) -> http.Response {
+    let coding: Option<Coding> = negotiate(req.header("Accept-Encoding") ?? "")
+    if res.status == 304 {
+        if coding is .Some(_) { return weaken_etag(move res) }
+        return res
+    }
+    if !compressible_type(options.mime_types, res.content_type) || excluded(options, req) { return res }
+    res = with_vary(move res)
+    if req.method() is .Head || res.body is .SizedEmpty(_) || res.body.len() < options.min_bytes { return res }
+    if res.status < 200 || res.status == 204 || res.header("Content-Encoding") is .Some(_) { return res }
+    if res.header("Cache-Control") is .Some(cc) {
+        if cc.ascii_lower_str().contains("no-transform") { return res }
+    }
+    let .Some(c) = coding else { return res }
+    let level: u8 = std.num.clamp(options.level, 1, 9)
+    let packed: Vec<u8> = match c {
+        .Gzip => std.compress.gzip.compress_level(res.body.as_bytes(), level),
+        .Deflate => std.compress.deflate.deflate_zlib_level(res.body.as_bytes(), level),
+    }
+    // A body that doesn't shrink goes out as it is.
+    if packed.len() >= res.body.len() { return res }
+    res.body = http.Body.Bytes(packed)
+    weaken_etag(res.with_header("Content-Encoding", c.token()))
+}
+
+/// The coding to answer with for an `Accept-Encoding` value: the acceptable one with the
+/// highest `q`, gzip on a tie. `*` stands for any coding the header doesn't name.
+pub fn negotiate(accept: str) -> Option<Coding> {
+    let gzip: i64 = -1
+    let deflate: i64 = -1
+    let any: i64 = -1
+    for item in accept.split(",") {
+        let parts: Vec<str> = item.split(";")
+        let name: str = parts[0].trim().ascii_lower_str()
+        let q: i64 = 1000
+        for i in 1u64..parts.len() {
+            let p: str = parts[i].trim().ascii_lower_str()
+            if p.starts_with("q=") { q = parse_q(p[2..].trim()) }
+        }
+        if name == "gzip" || name == "x-gzip" { gzip = q } else if name == "deflate" { deflate = q } else if name == "*" { any = q }
+    }
+    if gzip < 0 { gzip = any }
+    if deflate < 0 { deflate = any }
+    if gzip <= 0 && deflate <= 0 { return .None }
+    if gzip >= deflate { .Some(.Gzip) } else { .Some(.Deflate) }
+}
+
+/// A `q` value in thousandths: `"0.5"` is 500. Anything malformed counts as `0`, refusing the
+/// coding, as RFC 9110 leaves it to the server.
+priv fn parse_q(s: str) -> i64 {
+    if s.is_empty() || s.len() > 5 { return 0 }
+    let whole: u8 = s.byte(0)
+    if whole != 48 && whole != 49 { return 0 }
+    let value: i64 = if whole == 49 { 1000 } else { 0 }
+    if s.len() == 1 { return value }
+    if s.byte(1) != 46 { return 0 }
+    let scale: i64 = 100
+    for i in 2u64..s.len() {
+        let d: u8 = s.byte(i)
+        if d < 48 || d > 57 { return 0 }
+        value += (d - 48).to_i64() * scale
+        scale = scale / 10
+    }
+    // `q` is at most 1: `1.5` is as malformed as `abc`.
+    if value > 1000 { 0 } else { value }
+}
+
+priv fn compressible_type(types: Vec<str>, content_type: str) -> bool {
+    let semi: u64 = content_type.find(";") ?? content_type.len()
+    let media: str = content_type[..semi].trim().ascii_lower_str()
+    if media.is_empty() { return false }
+    for t in types {
+        let want: str = t.ascii_lower_str()
+        if want.ends_with("/") {
+            if media.starts_with(want) { return true }
+        } else if media == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn excluded(options: CompressionOptions, req: http.Request) -> bool {
+    let path: str = std.text.from_utf8_lossy(req.path())
+    let route: str = match req.route_pattern() {
+        .Some(r) => r.to_owned(),
+        .None => "",
+    }
+    for p in options.exclude_paths {
+        if p == path || p == route { return true }
+    }
+    false
+}
+
+/// `res` with `Accept-Encoding` added to its `Vary`.
+priv fn with_vary(move res: http.Response) -> http.Response {
+    match res.header("Vary") {
+        .None => res.with_header("Vary", "Accept-Encoding"),
+        .Some(v) => {
+            let lower: str = v.ascii_lower_str()
+            if lower.contains("accept-encoding") || lower.trim() == "*" { return res }
+            res.with_header("Vary", "$v, Accept-Encoding")
+        },
+    }
+}
+
+/// `res` with a strong `ETag` made weak.
+priv fn weaken_etag(move res: http.Response) -> http.Response {
+    let .Some(tag) = res.header("ETag") else { return res }
+    if tag.starts_with("W/") { return res }
+    res.with_header("ETag", "W/$tag")
+}
+
+/// The most a decoded body can be: request spans hold 32-bit offsets.
+priv const MAX_DECODED: u64 = 2_147_483_648
+
+/// What [[RequestDecompression]] accepts.
+@derive(Copy)
+pub struct DecompressionOptions {
+    /// The most bytes a body may grow to once decoded, so a small zip bomb can't fill memory.
+    pub max_bytes: u64 = 10_485_760,
+}
+
+/// Decodes request bodies sent with `Content-Encoding: gzip`, `deflate` or `zstd` before the
+/// handler reads them. A body that would decode past `options.max_bytes` gets `413`, a
+/// malformed one `400`, and any other coding `415`, all as problems. The request's headers
+/// still say `Content-Encoding` and the encoded length; only the body changes. Bodies spooled to
+/// disk by `body_plan: .Spool` are passed on undecoded.
+pub layer RequestDecompression(options: DecompressionOptions): http.Exchange needs { http.Exchange } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(encoding) = req.header("Content-Encoding") else { return http.Exchange.handle(meta, mut req, body) }
+        let coding: str = encoding.trim().ascii_lower_str()
+        if coding.is_empty() || coding == "identity" || body is .Spooled { .. } { return http.Exchange.handle(meta, mut req, body) }
+        if coding != "gzip" && coding != "x-gzip" && coding != "deflate" && coding != "zstd" {
+            return http.Outcome.Reply(problem(415, "Content-Encoding '$encoding' isn't supported"))
+        }
+        let decoded: Result<Vec<u8>, http.ResponseError> = try http.decode_content(coding, req.body_bytes(), std.num.min(options.max_bytes, MAX_DECODED))
+        match move decoded {
+            .Ok(bytes) => {
+                // The decoded body goes after everything else in the receive buffer, and the
+                // body span points at it.
+                let off: u64 = req.rx.len()
+                req.rx.push_bytes(bytes)
+                req.body_span = std.bytes.Span { off: off.to_u32(), len: (req.rx.len() - off).to_u32() }
+                http.Exchange.handle(meta, mut req, body)
+            },
+            .Err(.BodyTooLarge { .. }) => http.Outcome.Reply(problem(413, "the body is larger than ${options.max_bytes} bytes once decoded")),
+            .Err(_) => http.Outcome.Reply(problem(400, "the body isn't valid $coding")),
+        }
+    }
+    ..
+}
+
+priv fn problem(status: u16, detail: str) -> http.Response {
+    let p: http.ProblemDetails = http.ProblemDetails.from_status(status)
+    p.detail = detail.clone()
+    http.Response.problem_json(status, p)
+}

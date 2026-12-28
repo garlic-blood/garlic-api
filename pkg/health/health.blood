@@ -1,0 +1,127 @@
+/// Health endpoints for load balancers and orchestrators, .NET's `AddHealthChecks` and
+/// `MapHealthChecks`. Liveness says the process is up and serving; readiness says whether it
+/// can do useful work, by running the app's [[HealthChecks]]. Kubernetes restarts a pod that
+/// fails liveness and only stops routing to one that fails readiness, so keep dependencies
+/// out of liveness.
+namespace plasma.health
+
+/// One check's verdict, as .NET's `HealthStatus`.
+@derive(Copy, Eq, Show)
+pub enum HealthStatus {
+    Healthy,
+    /// Working, but not as well as it should: the endpoint still answers `200`.
+    Degraded,
+    Unhealthy,
+}
+
+pub fn HealthStatus.as_str(s: HealthStatus) -> str {
+    match s {
+        .Healthy => "Healthy",
+        .Degraded => "Degraded",
+        .Unhealthy => "Unhealthy",
+    }
+}
+
+/// How bad a status is, for picking the worst.
+priv fn severity(s: HealthStatus) -> u8 {
+    match s {
+        .Healthy => 0,
+        .Degraded => 1,
+        .Unhealthy => 2,
+    }
+}
+
+/// The result of one named check, .NET's `HealthReportEntry`.
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub name: str,
+    pub status: HealthStatus,
+    /// Shown only with [[HealthOptions.details]], since it can name internal systems.
+    pub description: str = "",
+}
+
+pub fn healthy(name: str) -> CheckResult { CheckResult { name: name.clone(), status: .Healthy } }
+
+pub fn degraded(name: str, description: str) -> CheckResult {
+    CheckResult { name: name.clone(), status: .Degraded, description: description.clone() }
+}
+
+pub fn unhealthy(name: str, description: str) -> CheckResult {
+    CheckResult { name: name.clone(), status: .Unhealthy, description: description.clone() }
+}
+
+/// The app's readiness checks, such as a database ping. Each call runs every check; keep them
+/// quick, since a probe waits for all of them and Blood can't cancel one that hangs.
+pub service HealthChecks {
+    fn check() -> Vec<CheckResult>
+}
+
+/// No checks: ready whenever the process serves.
+pub layer HealthChecks.None: HealthChecks {
+    fn check() -> Vec<CheckResult> { [] }
+}
+
+/// Where the endpoints are and what they show.
+pub struct HealthOptions {
+    /// Answers `200` while the process serves, without running checks. `""` turns it off.
+    pub live_path: str = "/health/live",
+    /// Runs [[HealthChecks]]: `200` when every check is healthy or degraded, `503` when one is
+    /// unhealthy. `""` turns it off.
+    pub ready_path: str = "/health/ready",
+    /// Include each check's name, status and description. Off by default: probes only need the
+    /// status code, and descriptions can say too much to the public.
+    pub details: bool = false,
+}
+
+@derive(std.Json)
+priv struct CheckJson {
+    name: str,
+    status: str,
+    @std.Json(omit_empty: true) description: str = "",
+}
+
+@derive(std.Json)
+priv struct ReportJson {
+    status: str,
+    @std.Json(omit_empty: true) checks: Vec<CheckJson> = [],
+}
+
+/// The worst status among `results`, `Healthy` when there are none.
+pub fn overall(results: Vec<CheckResult>) -> HealthStatus {
+    let worst: HealthStatus = .Healthy
+    for r in results {
+        if severity(r.status) > severity(worst) { worst = r.status }
+    }
+    worst
+}
+
+/// The answer to a probe given `results`: `503` when unhealthy, `200` otherwise, as JSON that
+/// shared caches don't keep.
+pub fn report(results: Vec<CheckResult>, details: bool) -> http.Response {
+    let status: HealthStatus = overall(results)
+    let checks: Vec<CheckJson> = []
+    if details {
+        for r in results { checks.push(CheckJson { name: r.name.clone(), status: r.status.as_str(), description: r.description.clone() }) }
+    }
+    let code: u16 = if status is .Unhealthy { 503 } else { 200 }
+    http.Response.json(code, ReportJson { status: status.as_str(), checks }).with_header("Cache-Control", "no-store")
+}
+
+/// `MapHealthChecks` for both endpoints: answers `GET` and `HEAD` on their paths from the
+/// request head, before routing, authentication or the body. Provide it after
+/// `plasma.authz.Authorize` and the rate limits, so probes don't need credentials and aren't
+/// counted, and inside `plasma.observe.RequestLog` if probes should be logged.
+pub layer Health(options: HealthOptions): http.Exchange needs { http.Exchange, HealthChecks } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !(req.method() is .Get || req.method() is .Head) { return http.Exchange.check_head(meta, req) }
+        let path: [u8] = req.path()
+        if !options.live_path.is_empty() && std.bytes.eq(path, std.bytes.of_str(options.live_path)) {
+            return http.ExchangeHeadVerdict.Reply(report([], false))
+        }
+        if !options.ready_path.is_empty() && std.bytes.eq(path, std.bytes.of_str(options.ready_path)) {
+            return http.ExchangeHeadVerdict.Reply(report(HealthChecks.check(), options.details))
+        }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}

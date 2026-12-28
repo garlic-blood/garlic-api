@@ -51,7 +51,7 @@ pub struct Errors {
     plasma.validation.derive_validate,
     attrs: plasma.validation.ValidateAttrs,
     outputs: ["default", "fn {T}.json_schema"],
-    uses: [plasma.validation.internal.check],
+    uses: [plasma.validation.internal.check, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each],
 )
 pub trait Validate {
     fn validate(value: Self, mut errors: Errors)
@@ -91,6 +91,11 @@ pub fn Errors.nested<T: Validate>(mut e: Errors, field: str, value: T) {
     let child: Errors = Errors { prefix: e.path(field) }
     value.validate(mut child)
     for v in move child.items { e.items.push(move v) }
+}
+
+/// Validates `value` as the object at `field` when it is `Some`.
+pub fn Errors.nested_option<T: Validate>(mut e: Errors, field: str, value: Option<T>) {
+    if value is .Some(v) { e.nested(field, v) }
 }
 
 /// Validates each item of `values` as `field[i]`.

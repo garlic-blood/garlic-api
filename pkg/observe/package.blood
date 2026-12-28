@@ -1,0 +1,10 @@
+/// `plasma.observe`: request logging and tracing (.NET's `UseHttpLogging` and the OpenTelemetry
+/// ASP.NET Core instrumentation) on `std.Log`. The `log` package writes it to stderr or files, or
+/// exports it over OTLP.
+Package {
+    name: "plasma.observe"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

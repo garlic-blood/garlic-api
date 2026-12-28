@@ -1,0 +1,149 @@
+namespace plasma.forms
+
+priv const CT: str = "multipart/form-data; boundary=XyZ"
+
+/// `lines` joined with CRLF, as a browser sends a body.
+priv fn crlf(lines: Vec<str>) -> Vec<u8> { std.bytes.of_str(std.text.join(lines, "\r\n")) }
+
+test "fields and files come back in order, and boundary-like bytes inside a file stay in it" {
+    let body: Vec<u8> = crlf([
+        "this preamble is ignored",
+        "--XyZ",
+        "Content-Disposition: form-data; name=\"title\"",
+        "",
+        "Holiday",
+        "--XyZ",
+        "Content-Disposition: form-data; name=\"tag\"",
+        "",
+        "beach",
+        "--XyZ",
+        "content-disposition: form-data; name=\"tag\"",
+        "",
+        "sun; sea",
+        "--XyZ",
+        "Content-Disposition: form-data; name=\"photo\"; filename=\"C:\\\\Users\\\\ada\\\\me.png\"",
+        "Content-Type: image/png",
+        "",
+        // Looks like a delimiter, but isn't one: no line break before it, and a line break
+        // followed by a different boundary.
+        "--XyZ inline\r\n--XyZZ not a delimiter\r\n-XyZ",
+        "--XyZ",
+        "Content-Disposition: form-data; name=\"notes\"; filename=\"../../etc/notes.txt\"",
+        "",
+        "",
+        "--XyZ--",
+        "epilogue",
+    ])
+    let form: MultipartForm = parse(CT, body)?
+    assert form.fields == [("title", "Holiday"), ("tag", "beach"), ("tag", "sun; sea")]
+    assert form.field("tag") == .Some("beach")
+    assert form.field_values("tag") == ["beach", "sun; sea"]
+    assert form.field("missing") == .None
+    assert form.files.len() == 2
+    let .Some(photo) = form.file("photo") else { fail missing("photo") }
+    // The backslashes came through quoted-string escapes, and the directory part is dropped.
+    assert photo.file_name == "me.png"
+    assert photo.content_type == "image/png"
+    assert std.text.from_utf8_lossy(photo.data) == "--XyZ inline\r\n--XyZZ not a delimiter\r\n-XyZ"
+    let notes: FormFile = form.files[1].clone()
+    assert notes.file_name == "notes.txt" && notes.content_type == "application/octet-stream"
+    assert notes.data.is_empty()
+}
+
+test "binary file content survives byte for byte, and the boundary can be quoted" {
+    let body: Vec<u8> = std.bytes.of_str("--a b\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"x.bin\"\r\n\r\n")
+    let raw: Vec<u8> = [0u8, 255u8, 13u8, 10u8, 45u8, 45u8, 13u8, 0u8]
+    for b in raw { body.push(b) }
+    for b in std.bytes.of_str("\r\n--a b--\r\n") { body.push(b) }
+    let form: MultipartForm = parse("Multipart/Form-Data; charset=utf-8; boundary=\"a b\"", body)?
+    assert form.files.len() == 1
+    assert form.files[0].data == raw
+}
+
+/// The status `parse` fails with, or `0`.
+priv fn refusal(content_type: str, body: Vec<u8>, limits: Limits = Limits {}) -> u16 {
+    match try parse(content_type, body, limits) {
+        .Ok(_) => 0,
+        .Err(e) => e.status,
+    }
+}
+
+priv fn field_part(name: str, value: str) -> Vec<str> {
+    ["--XyZ", "Content-Disposition: form-data; name=\"$name\"", "", value.clone()]
+}
+
+priv fn file_part(name: str) -> Vec<str> {
+    ["--XyZ", "Content-Disposition: form-data; name=\"$name\"; filename=\"$name.txt\"", "", "data"]
+}
+
+priv fn form_of(parts: Vec<Vec<str>>) -> Vec<u8> {
+    let lines: Vec<str> = []
+    for p in parts {
+        for l in p { lines.push(l.clone()) }
+    }
+    lines.push("--XyZ--")
+    crlf(lines)
+}
+
+test "each limit admits a form at its cap and refuses one past it with 413" {
+    let limits: Limits = Limits { max_parts: 3, max_files: 2, max_field_bytes: 5, max_file_bytes: 4 }
+    assert refusal(CT, form_of([field_part("a", "12345"), file_part("f"), file_part("g")]), limits) == 0
+    assert refusal(CT, form_of([field_part("a", "123456")]), limits) == 413
+    assert refusal(CT, form_of([file_part("f"), file_part("g"), file_part("h")]), limits) == 413
+    assert refusal(CT, form_of([field_part("a", "1"), field_part("b", "2"), field_part("c", "3"), field_part("d", "4")]), limits) == 413
+    let big_file: Vec<str> = ["--XyZ", "Content-Disposition: form-data; name=\"f\"; filename=\"f\"", "", "12345"]
+    assert refusal(CT, form_of([big_file]), limits) == 413
+    // The header line is exactly 40 bytes.
+    assert refusal(CT, form_of([field_part("a", "1")]), Limits { max_header_bytes: 40 }) == 0
+    let long_headers: Limits = Limits { max_header_bytes: 39 }
+    assert refusal(CT, form_of([field_part("a", "1")]), long_headers) == 413
+}
+
+test "a body that isn't a well-formed form is refused, as 415 or 400" {
+    assert refusal("application/json", form_of([field_part("a", "1")])) == 415
+    assert refusal("multipart/form-data", form_of([field_part("a", "1")])) == 400
+    // No closing delimiter.
+    assert refusal(CT, crlf(field_part("a", "1"))) == 400
+    // No field name, and no Content-Disposition at all.
+    assert refusal(CT, form_of([["--XyZ", "Content-Disposition: form-data; filename=\"x\"", "", "1"]])) == 400
+    assert refusal(CT, form_of([["--XyZ", "Content-Type: text/plain", "", "1"]])) == 400
+    // A text field that isn't UTF-8.
+    let bad: Vec<u8> = std.bytes.of_str("--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n")
+    bad.push(255u8)
+    for b in std.bytes.of_str("\r\n--XyZ--") { bad.push(b) }
+    assert refusal(CT, bad) == 400
+}
+
+@derive(http.Api)
+pub service UploadTest {
+    @http.post(path: "/upload", public: true)
+    @http.request(req)
+    fn upload(req: http.Request) -> str fails { http.Answered }
+}
+
+priv layer UploadTestLive: UploadTest {
+    fn upload(req: http.Request) -> str fails { http.Answered } {
+        let form: MultipartForm = read(req, Limits { max_files: 1 })?
+        let .Some(i) = form.file_index("doc") else { fail missing("doc") }
+        "${form.field("title") ?? "-"}: ${form.files[i].file_name} (${form.files[i].data.len()} bytes)"
+    }
+}
+
+test "a handler reads an upload, and refusals reach the client as problems" {
+    provide { UploadTestLive, UploadTest.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ok: http.TestRes = srv.call(http.TestReq.post("/upload").header("Content-Type", CT).body_bytes(form_of([
+            field_part("title", "Report"),
+            ["--XyZ", "Content-Disposition: form-data; name=\"doc\"; filename=\"q3.pdf\"", "Content-Type: application/pdf", "", "%PDF-1.7"],
+        ])))
+        assert ok.status == 200
+        assert ok.body_text()? == "Report: q3.pdf (8 bytes)"
+        let no_doc: http.TestRes = srv.call(http.TestReq.post("/upload").header("Content-Type", CT).body_bytes(form_of([field_part("title", "x")])))
+        assert no_doc.status == 400 && no_doc.content_type() == .Some("application/problem+json")
+        assert no_doc.body_text()?.contains("the form has no 'doc'")
+        let two: http.TestRes = srv.call(http.TestReq.post("/upload").header("Content-Type", CT).body_bytes(form_of([file_part("doc"), file_part("doc")])))
+        assert two.status == 413
+        let json: http.TestRes = srv.call(http.TestReq.post("/upload").body_json("{}"))
+        assert json.status == 415 && json.content_type() == .Some("application/problem+json")
+    }
+}

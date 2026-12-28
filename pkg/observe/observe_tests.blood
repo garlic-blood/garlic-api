@@ -1,0 +1,162 @@
+namespace plasma.observe
+
+@derive(http.Api)
+pub service LogTest {
+    /// Takes 1.25 ms of simulated time.
+    @http.get(path: "/items/{id}", public: true)
+    fn item(id: u64) -> str
+
+    @http.get(path: "/broken", public: true)
+    fn broken() -> http.Response
+
+    @http.get(path: "/blocked", public: true)
+    fn blocked() -> str
+}
+
+priv layer LogTestLive: LogTest needs { std.sim.ClockCtrl } {
+    fn item(id: u64) -> str {
+        std.sim.ClockCtrl.advance(1_250_000)
+        "item $id"
+    }
+    fn broken() -> http.Response { http.Response.status_problem(503) }
+    fn blocked() -> str { "never" }
+}
+
+/// Refuses `/blocked` from the head, as `Authorize` refuses a request without credentials.
+priv layer RefuseBlocked: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if std.bytes.eq(req.path(), b"/blocked") { return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(401)) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+/// What a capturing logger saw, one record per line.
+priv service Captured {
+    fn records() -> Vec<str>
+}
+
+/// A `std.Log` that keeps every record as text, numbering span ids from 1.
+priv layer CaptureLog: std.Log, Captured {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let next_id: std.sync.Mutex<u64> = std.sync.Mutex.new(1)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let trace: str = match ctx {
+            .Some(c) => c.trace_id.to_hex(),
+            .None => "-",
+        }
+        keep(seen, "line ${level.as_str()} $target trace=$trace \"$msg\" ${fields_text(fields)}")
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let n: u64 = std.sync.Mutex.with<u64, u64>(next_id, |mut i: u64| -> u64 {
+            i += 1
+            i - 1
+        })
+        let id: std.log.SpanId = std.log.SpanId.from_u64(n) ?? return .None
+        let ctx: std.log.SpanContext = match parent {
+            .Some(p) => p.child(id),
+            .None => std.log.SpanContext { trace_id: std.log.TraceId.from_u64s(0, 7) ?? return .None, span_id: id, flags: 1 },
+        }
+        let parent_text: str = match parent {
+            .Some(p) => p.span_id.to_hex(),
+            .None => "-",
+        }
+        keep(seen, "begin ${level.as_str()} $target \"$name\" span=$n trace=${ctx.trace_id.to_hex()} parent=$parent_text ${fields_text(fields)}")
+        .Some(std.log.SpanOpen.new(ctx, .None, 0))
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let parts: (std.log.SpanContext, Option<std.log.SpanId>, u64) = std.log.SpanOpen.into_parts(move open)
+        let status_text: str = match status {
+            .Unset => "unset",
+            .Ok => "ok",
+            .Error => "error",
+        }
+        keep(seen, "end span=${parts.0.span_id.as_u64()} $status_text ${fields_text(fields)}")
+    }
+
+    fn records() -> Vec<str> {
+        std.sync.Mutex.with<Vec<str>, Vec<str>>(seen, |mut v: Vec<str>| -> Vec<str> { std.mem.take(mut v) })
+    }
+}
+
+priv fn keep(seen: std.sync.Mutex<Vec<str>>, line: str) {
+    std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(line.clone()) })
+}
+
+priv fn fields_text(fields: [std.log.Field]) -> str {
+    let parts: Vec<str> = []
+    for f in fields {
+        parts.push(match f {
+            .Str(k, v) => "$k=$v",
+            .Int(k, n) => "$k=$n",
+            .Uint(k, n) => "$k=$n",
+            .Float(k, x) => "$k=$x",
+            .Bool(k, b) => "$k=$b",
+        })
+    }
+    std.text.join(parts, " ")
+}
+
+/// When `http.TestServer` says every request head arrived (`RequestMeta.start_ns`).
+priv const ARRIVAL: u64 = 1_000_000_000
+
+/// The records of one call to `req`, made with the clock at the request's arrival.
+priv fn logged(srv: http.TestServer, req: http.TestReq) -> Vec<str> needs { http.Exchange, Captured, std.sim.ClockCtrl } {
+    std.sim.ClockCtrl.set_mono(ARRIVAL)
+    let _ = srv.call(req)
+    Captured.records()
+}
+
+test "a request continues the caller's trace, and its line has the route, status and duration" {
+    let options: RequestLogOptions = RequestLogOptions { request_headers: ["User-Agent", "Authorization", "user-agent"] }
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, CaptureLog,
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RefuseBlocked, RequestLog(options),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let req: http.TestReq = http.TestReq.get("/items/7?token=secret")
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .header("User-Agent", "curl/8.11")
+            .bearer("secret-token")
+        assert logged(srv, req) == [
+            "begin info plasma.http \"GET /items/{id}\" span=1 trace=4bf92f3577b34da6a3ce929d0e0e4736 parent=00f067aa0ba902b7 http.request.method=GET url.path=/items/7 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
+            "line info plasma.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id}",
+            "end span=1 unset http.response.status_code=200",
+        ]
+    }
+}
+
+test "server errors and head refusals are logged, and unmatched paths have no route" {
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, CaptureLog,
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RefuseBlocked, RequestLog(RequestLogOptions {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let broken: Vec<str> = logged(srv, http.TestReq.get("/broken"))
+        assert broken.len() == 3
+        assert broken[1].starts_with("line error plasma.http trace=00000000000000000000000000000007 \"GET /broken 503 in 0.000 ms\"")
+        assert broken[2] == "end span=1 error http.response.status_code=503"
+        // Refused before the handler: one span, one line, with the refusal's status.
+        let blocked: Vec<str> = logged(srv, http.TestReq.get("/blocked"))
+        assert blocked.len() == 3
+        assert blocked[0].starts_with("begin info plasma.http \"GET /blocked\" span=2")
+        assert blocked[1].contains("\"GET /blocked 401 in 0.000 ms\"")
+        let missing: Vec<str> = logged(srv, http.TestReq.get("/nowhere"))
+        assert missing[0].starts_with("begin info plasma.http \"GET\" span=3")
+        assert !missing[0].contains("http.route")
+        assert missing[1].contains("\"GET /nowhere 404 in 0.000 ms\"")
+    }
+}
+
+test "durations print as milliseconds with three decimals" {
+    assert duration_text(0) == "0.000 ms"
+    assert duration_text(999) == "0.000 ms"
+    assert duration_text(7_000) == "0.007 ms"
+    assert duration_text(42_000) == "0.042 ms"
+    assert duration_text(12_345_678) == "12.345 ms"
+}
