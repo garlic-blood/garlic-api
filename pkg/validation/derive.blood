@@ -62,7 +62,7 @@ pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
 priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Struct { fields, .. } = info.shape else {
-        fail refuse("", "derive plasma.validation.Validate on a struct")
+        fail refuse("", "derive plasma.validation.Validate on a struct; on a service, derive plasma.validation.Validated")
     }
     let schema: str = object_schema(s, fields, info.doc)?
     let check: std.meta.Def = std.meta.declared_use(s, "plasma.validation.internal.check")?
@@ -85,8 +85,71 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [std.meta.ImplFn { name: "validate", overflow: .Default, body }] },
         std.meta.Item.Fn { name: "${info.name}.json_schema", params: [], return_type: str_ty, needs: [], overflow: .Default, body: schema_body },
+        std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "plasma.validation.Validated")?, self_type: target_ty, fns: [] },
     ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_validated(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
+        let std.meta.DefShape.Service { ops, .. } = info.shape else {
+            fail refuse("", "derive plasma.validation.Validated on a service that also derives http.Api; on a struct, derive plasma.validation.Validate")
+        }
+        validated_layer(s, info.name, ops)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+/// `layer {T}.Validated: T needs { T, Messages }` for service `T`: each operation validates every
+/// parameter whose type is [[Validated]], then calls the `T` provided before it. An
+/// operation with such a parameter must be able to fail with `http.Answered`, which carries the
+/// `400`.
+priv fn validated_layer(s: std.meta.Schema, name: str, ops: Vec<std.meta.OpSig>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let validate: std.meta.Def = std.meta.declared_use(s, "plasma.validation.validate")?
+    let answered: std.meta.Def = std.meta.declared_use(s, "http.Answered")?
+    let messages: std.meta.Def = std.meta.declared_use(s, "plasma.validation.Messages")?
+    let b: std.meta.Builder = std.meta.builder(s)
+    let fns: Vec<std.meta.ImplFn> = []
+    for op in ops {
+        let steps: Vec<std.meta.Expr> = []
+        let args: Vec<std.meta.CallArg> = []
+        for k in 0u64..op.sig.params.len() {
+            let p: std.meta.ParamSig = op.sig.params[k]
+            if std.meta.has_impl(s, p.ty) {
+                let can_answer: bool = for f in op.sig.fails {
+                    if f.id == answered.id { break true }
+                } else { false }
+                if !can_answer {
+                    fail refuse(op.sig.name, "`${p.name}` is validated, so `${op.sig.name}` must declare `fails { http.Answered }` for the `400` it can answer")
+                }
+                let checked: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+                    callee: validate,
+                    type_args: [p.ty],
+                    has_member: false,
+                    member: "",
+                    args: [std.meta.read_arg(std.meta.param(mut b, k.to_u32()))],
+                })
+                steps.push(std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: checked }))
+            }
+            let v: std.meta.Expr = std.meta.param(mut b, k.to_u32())
+            args.push(match p.convention {
+                .Read => std.meta.read_arg(v),
+                .Inout => std.meta.inout_arg(v),
+                .Move => std.meta.CallArg { convention: .Move, value: v },
+            })
+        }
+        let call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+        let inner: std.meta.Expr = if op.sig.fails.is_empty() { call } else { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: call }) }
+        let body: std.meta.Expr = if steps.is_empty() { inner } else { std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts: steps, has_tail: true, tail: inner }) }
+        fns.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body })
+    }
+    let needs: Vec<std.meta.Ty> = [std.meta.named_ty(mut b, s.target), std.meta.named_ty(mut b, messages)]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [
+        std.meta.Item.Layer { name: "$name.Validated", params: [], needs, ops: fns, target: .None },
+    ] }
 }
 
 /// `check` followed by a call validating each field whose type implements [[Validate]]:

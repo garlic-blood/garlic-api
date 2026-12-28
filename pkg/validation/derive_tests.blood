@@ -114,3 +114,49 @@ test "fields whose types derive Validate are validated under their own paths" {
 test "nested types appear in the schema as references" {
     assert Order.json_schema() == r##"{"type":"object","properties":{"name":{"type":"string","minLength":1},"address":{"$ref":"#/components/schemas/Address"},"billing":{"anyOf":[{"$ref":"#/components/schemas/Address"},{"type":"null"}]},"lines":{"type":"array","items":{"$ref":"#/components/schemas/Line"}},"note":{"$ref":"#/components/schemas/Note"}},"required":["name"]}"##
 }
+
+/// A hand-written `Validate` opts in to `Validated` services with the marker.
+impl Validated for VAddress {}
+
+/// Operations taking a derived, a hand-written and an unvalidated parameter.
+@derive(Validated)
+priv service Desk {
+    fn file(draft: Draft, note: str) -> str fails { http.Answered }
+    fn ship(to: VAddress) -> str fails { http.Answered }
+    fn count(n: u64) -> u64
+}
+
+/// Answers with what reached it, never validating anything itself.
+priv layer DeskLive: Desk {
+    fn file(draft: Draft, note: str) -> str fails { http.Answered } { "filed:${draft.title}:$note" }
+    fn ship(to: VAddress) -> str fails { http.Answered } { "shipped:${to.zip}" }
+    fn count(n: u64) -> u64 { n + 1 }
+}
+
+/// What `call` answered: its text, or the status and body of the answer it failed with.
+priv fn answered(r: Result<str, http.Answered>) -> str {
+    match r {
+        .Ok(t) => t.clone(),
+        .Err(http.Answered { answer }) => {
+            let body: str = match answer.body { .Text(t) => t.clone(), _ => "" }
+            "${answer.status} $body"
+        },
+    }
+}
+
+test "a Validated service refuses bad inputs before its handler and passes good ones through" {
+    provide { Messages.English, DeskLive, Desk.Validated } {
+        assert answered(try Desk.file(Draft { title: "Ship", due: .Some("today") }, "now")) == "filed:Ship:now"
+        let bad: str = answered(try Desk.file(Draft { title: "", priority: 9, due: .Some("today") }, "now"))
+        assert bad.starts_with("400 {\"type\":\"https://tools.ietf.org/html/rfc9110#section-15.5.1\"")
+        assert bad.contains("\"errors\":{\"title\":[\"The title field is required.\"],\"priority\":[\"The field priority must be between 1 and 5.\"]}")
+        // A hand-written impl is checked too, once it carries the marker.
+        assert answered(try Desk.ship(VAddress { street: "Main", zip: "12345" })) == "shipped:12345"
+        assert answered(try Desk.ship(VAddress { street: "", zip: "1" })).starts_with("400 ")
+        assert Desk.count(1) == 2
+    }
+    // Without the layer, the handler sees whatever it's given.
+    provide { Messages.English, DeskLive } {
+        assert answered(try Desk.file(Draft { title: "" }, "now")) == "filed::now"
+    }
+}

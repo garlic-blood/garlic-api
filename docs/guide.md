@@ -31,7 +31,7 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | `TypedResults.Ok(todo)`, `Created(...)` | return `Todo`, or `http.With.created(todo).with_header("Location", ...)` |
 | `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
 | `AddProblemDetails()` | errors are `application/problem+json` by default |
-| `AddValidation()` and DataAnnotations | `impl plasma.validation.Validate`, then `plasma.validation.validate(input)?` in the handler |
+| `AddValidation()` and DataAnnotations | `@derive(plasma.validation.Validate)` on the input type, and `@derive(http.Api, plasma.validation.Validated)` with `{T}.Validated` provided in front of the handlers |
 | async validators (`AsyncValidationAttribute`) | add to `plasma.validation.Errors` from the handler, which can use any service |
 | validation localization | provide your own `plasma.validation.Messages` layer |
 | `AddJwtBearer(...)` with a signing key | `plasma.auth.Authenticator.JwtBearer(key, plasma.auth.JwtBearerOptions { issuer, audience })` |
@@ -124,11 +124,26 @@ impl plasma.validation.Validate for NewTodo {
         e.each("items", value.items)    // records items[0].sku, ...
     }
 }
+
+// Lets `Validated` services check it; the derive writes this line for you.
+impl plasma.validation.Validated for NewTodo {}
 ```
 
 The other helpers are `required_some`, `min_length`, `max_length`, `count`, `range`, `range_u64`, `email`, `one_of`, and `fail` for a rule with its own message. As in .NET, empty text passes the length, email and URL checks; pair them with `required` to refuse it.
 
-The handler's first line is `plasma.validation.validate(input)?`. When a rule fails, the request gets the same answer as .NET's `HttpValidationProblemDetails`:
+Derive `plasma.validation.Validated` on the service, and provide the `{T}.Validated` layer it emits right after the handlers. Each operation then validates every parameter whose type is `Validated`, which includes `@http.body`, `@http.form` and `@http.query_struct` inputs, before its handler runs. The handler never sees an invalid input, and the body is decoded only once:
+
+```rust
+@derive(http.Api, plasma.validation.Validated)
+pub service Todos {
+    @http.post(path: "/todos", status: 201)
+    fn create(input: NewTodo) -> http.With<Todo> fails { http.Answered }
+}
+
+provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Validated, Todos.Http.App } { http.App.handle(mut req) }
+```
+
+An operation with a validated parameter must declare `fails { http.Answered }`, which carries the `400`, or the derive refuses it. Leaving `Todos.Validated` out of the `provide` list isn't a compile error, because `Todos.Http.App` accepts any `Todos` layer, so test one invalid request through the whole app, as the to-do example does. A handler that still calls `plasma.validation.validate(input)?` itself just checks the same rules twice. Without the layer, call `validate(input)?` as the handler's first line. Either way, when a rule fails, the request gets the same answer as .NET's `HttpValidationProblemDetails`:
 
 ```json
 {"type":"https://tools.ietf.org/html/rfc9110#section-15.5.1","title":"One or more validation errors occurred.","status":400,

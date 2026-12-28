@@ -50,12 +50,29 @@ pub struct Errors {
 @deriver(
     plasma.validation.derive_validate,
     attrs: plasma.validation.ValidateAttrs,
-    outputs: ["default", "fn {T}.json_schema"],
-    uses: [plasma.validation.internal.check, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each],
+    outputs: ["default", "fn {T}.json_schema", "impl plasma.validation.Validated for {T}"],
+    uses: [plasma.validation.internal.check, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each, plasma.validation.Validated],
 )
 pub trait Validate {
     fn validate(value: Self, mut errors: Errors)
 }
+
+/// Derived on a `@derive(http.Api)` service, emits `layer {T}.Validated: T needs { T, Messages }`.
+/// Each of its operations validates every parameter whose type is `Validated`, then calls the
+/// `T` provided before it, so a handler never sees an input that breaks its rules, as .NET's
+/// `AddValidation()` runs before the endpoint:
+///
+///     @derive(http.Api, plasma.validation.Validated)
+///     pub service Todos { fn create(input: NewTodo) -> Todo fails { http.Answered } }
+///
+///     provide { TodosLive, Todos.Validated, Todos.Http.App } { ... }
+///
+/// `@derive(Validate)` on a struct also makes it `Validated`. A type that implements [[Validate]]
+/// by hand adds `impl plasma.validation.Validated for T {}`, or the layer passes it unchecked.
+/// An operation with a validated parameter must declare `fails { http.Answered }`, which carries
+/// the `400`.
+@deriver(plasma.validation.derive_validated, outputs: ["layer {T}.Validated"], uses: [plasma.validation.validate, plasma.validation.Messages, http.Answered])
+pub trait Validated {}
 
 /// No violations, at the root path.
 pub fn Errors.new() -> Errors { Errors {} }

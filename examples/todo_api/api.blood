@@ -54,8 +54,10 @@ impl plasma.authz.PolicyType for Admin {
 /// caller, and `@plasma.authz.require` adds a policy on top. Typed results are the return type
 /// and the `fails` row: `get` is .NET's `Results<Ok<Todo>, NotFound>`.
 // `plasma.openapi.Schemas` adds the JSON Schemas and these doc comments to `openapi()`, and
-// `plasma.authz.Authorization` turns the attributes into `Todos.authorization()`.
-@derive(http.Api, plasma.openapi.Schemas, plasma.authz.Authorization)
+// `plasma.authz.Authorization` turns the attributes into `Todos.authorization()`, and
+// `plasma.validation.Validated` emits `Todos.Validated`, which checks every body before its
+// handler runs.
+@derive(http.Api, plasma.openapi.Schemas, plasma.authz.Authorization, plasma.validation.Validated)
 @http.Api(prefix: "/api", description: "To-dos")
 pub service Todos {
     /// Answers `ok` while the server is up.
@@ -240,7 +242,7 @@ pub layer TodoStore.Memory: TodoStore {
 
 /// The handlers. Each one that needs the caller takes it as `me`. Writes drop what the cache
 /// keeps for the caller: their list, tagged `todos:` and their id by [[output_cache]].
-pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.validation.Messages, plasma.cache.HybridCache } {
+pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.cache.HybridCache } {
     fn health() -> str { "ok" }
 
     fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(plasma.auth.CurrentUser.get()?.id()) }
@@ -254,7 +256,7 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.va
     }
 
     fn create(input: NewTodo) -> http.With<Todo> fails { plasma.results.Conflict, http.Answered } {
-        plasma.validation.validate(input)?
+        // `input` already passed its rules: [[TodosApp]] provides `Todos.Validated` in front.
         let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
         let .Some(todo) = TodoStore.add(me.id(), input.title.trim(), input.tags) else { fail plasma.results.Conflict {} }
         plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
@@ -274,7 +276,8 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.va
 
 /// Serves [[Todos]] with the caller in scope: each request gets its own [[TodosLive]] with
 /// `plasma.auth.CurrentUser` set to the caller `plasma.authz.Authorize` already authenticated,
-/// the way Effect's security middleware `provides: CurrentUser`. The store outlives requests
+/// the way Effect's security middleware `provides: CurrentUser`, and with `Todos.Validated` in
+/// front of it, so every body is validated before its handler runs. The store outlives requests
 /// because it's provided outside.
 pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages, plasma.cache.HybridCache } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -283,6 +286,6 @@ pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.vali
 
     fn handle(mut req: http.Request) -> http.Response {
         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
+        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Validated, Todos.Http.App } { http.App.handle(mut req) }
     }
 }
