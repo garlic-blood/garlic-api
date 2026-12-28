@@ -30,10 +30,13 @@ priv const SECRET_HEADERS: [str; 4] = ["authorization", "cookie", "x-api-key", "
 /// request with a W3C `traceparent` header continues that trace, so the span joins the
 /// caller's. The line carries the span's context, so log backends link it to the trace.
 ///
+/// While the handler runs, [[RequestContext]] holds the request, so [[TaggedLog]] can tag what
+/// the handler logs.
+///
 /// Provide it last, outside every other layer, so it sees refusals from `plasma.authz.Authorize`
 /// and the rate limits too: those are logged with the status they answered. A streamed answer
 /// is logged when it starts. Paths are logged without their query, which can carry secrets.
-pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exchange, std.Log, std.sys.Clock } {
+pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exchange, RequestContext, std.Log, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         match http.Exchange.check_head(meta, req) {
             .Reply(res) => {
@@ -48,11 +51,99 @@ pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exc
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let span: Option<std.log.Span> = open_span(options, meta, req)
+        RequestContext.set(.Some(RequestTags { ctx: span_context(span, meta), method: method_name(req.method()), route: route_of(req) }))
         let outcome: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        RequestContext.set(.None)
         finish(options, move span, meta, req, outcome_status(outcome))
         outcome
     }
     ..
+}
+
+/// The request whose handler is running, as [[TaggedLog]] adds it to log lines.
+@derive(Eq, Show)
+pub struct RequestTags {
+    /// The request's span, or the caller's `traceparent` when [[RequestLog]] opens no span.
+    pub ctx: Option<std.log.SpanContext>,
+    pub method: str,
+    /// The route pattern, such as `/api/todos/{id}`, or `""` when no route matched.
+    pub route: str,
+}
+
+/// The request whose handler is running. [[RequestLog]] sets it around each handler, and
+/// [[TaggedLog]] reads it. An app that doesn't tag its lines provides [[RequestContext.None]].
+pub service RequestContext {
+    fn current() -> Option<RequestTags>
+    fn set(tags: Option<RequestTags>)
+}
+
+/// Holds no request: log lines stay as they are.
+pub layer RequestContext.None: RequestContext {
+    fn current() -> Option<RequestTags> { .None }
+    fn set(_tags: Option<RequestTags>) {}
+}
+
+/// Ties every `std.Log` line written while a handler runs to its request, whoever writes it:
+/// the handler, the app's services, or a library such as `sql.SlowLog`. A line without a span
+/// context gets the request's, and every line gets `http.request.method` and `http.route`. A
+/// span without a parent becomes a child of the request's span. Lines outside a handler, and
+/// lines from an SSE stream or a body that runs after the handler returns, pass through as
+/// they are.
+///
+/// Provide it once per shard, next to `plasma.authz.Caller.Slot` and above the app's log sink,
+/// so the requests of one thread never mix with another's:
+///
+///     provide { log.Stderr(config), plasma.authz.Caller.Slot, plasma.observe.TaggedLog, AppHandlers, ... } {
+///         plasma.stack.serve_api_on(listener, api)?
+///     }
+pub layer TaggedLog: std.Log, RequestContext needs { std.Log } {
+    let slot: std.sync.Mutex<Option<RequestTags>> = std.sync.Mutex.new(.None)
+
+    fn current() -> Option<RequestTags> { held(slot) }
+
+    fn set(tags: Option<RequestTags>) {
+        std.sync.Mutex.with<Option<RequestTags>, ()>(slot, |mut c: Option<RequestTags>| { c = tags.clone() })
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let .Some(tags) = held(slot) else { return std.Log.emit(level, target, ctx, msg, fields) }
+        let tagged: Vec<std.log.Field> = Vec.with_capacity(fields.len() + 2)
+        tagged.push(std.log.Field.Str("http.request.method", tags.method))
+        if !tags.route.is_empty() { tagged.push(std.log.Field.Str("http.route", tags.route)) }
+        for i in 0..fields.len() {
+            let f = fields[i]
+            tagged.push(move f)
+        }
+        std.Log.emit(level, target, if ctx is .Some(_) { ctx } else { tags.ctx }, msg, tagged)
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        if parent is .Some(_) { return std.Log.begin_span(level, target, parent, name, fields) }
+        let request: Option<std.log.SpanContext> = match held(slot) {
+            .Some(tags) => tags.ctx,
+            .None => .None,
+        }
+        std.Log.begin_span(level, target, request, name, fields)
+    }
+
+    // A layer for two services can't forward with `..`.
+    fn enabled(level: std.log.Level, target: str) -> bool { std.Log.enabled(level, target) }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        std.Log.end_span(move open, status, fields)
+    }
+}
+
+priv fn held(slot: std.sync.Mutex<Option<RequestTags>>) -> Option<RequestTags> {
+    std.sync.Mutex.with<Option<RequestTags>, Option<RequestTags>>(slot, |mut c: Option<RequestTags>| -> Option<RequestTags> { c.clone() })
+}
+
+/// The span context `span` runs in, or the caller's when there is no span.
+priv fn span_context(span: Option<std.log.Span>, meta: http.RequestMeta) -> Option<std.log.SpanContext> {
+    if span is .Some(s) {
+        if s.context() is .Some(c) { return .Some(c) }
+    }
+    meta.trace
 }
 
 /// `listed`, lowercased, without the headers that carry credentials.
@@ -131,10 +222,7 @@ priv fn open_span(options: RequestLogOptions, meta: http.RequestMeta, req: http.
 priv fn finish(options: RequestLogOptions, move span: Option<std.log.Span>, meta: http.RequestMeta, req: http.Request, status: u16) needs { std.Log, std.sys.Clock } {
     let failed: bool = status == 0 || status >= 500
     let level: std.log.Level = if failed { .Error } else { options.level }
-    let ctx: Option<std.log.SpanContext> = meta.trace
-    if span is .Some(s) {
-        if s.context() is .Some(c) { ctx = .Some(c) }
-    }
+    let ctx: Option<std.log.SpanContext> = span_context(span, meta)
     let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns)
     let status_text: str = if status == 0 { "aborted" } else { "$status" }
     let path: str = std.text.from_utf8_lossy(req.path())

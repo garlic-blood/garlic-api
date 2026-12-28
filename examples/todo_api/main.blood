@@ -181,9 +181,11 @@ pub fn api_options(document: str, https_redirect: bool) -> plasma.stack.ApiOptio
 priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         provide {
-            // One text line per request on stderr.
+            // One text line per request on stderr, and lines the handlers write tagged with
+            // their request's trace and route.
             std.Log.Null,
             log.Stderr(log.Stderr.Config {}),
+            plasma.observe.TaggedLog,
             plasma.authz.Caller.Slot,
             TodoChecks,
             TodosApp,

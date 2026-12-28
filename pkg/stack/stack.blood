@@ -6,7 +6,7 @@
 /// the defaults share, and any layers that belong inside authorization, such as an output cache.
 /// [[serve_api_on]] wraps all of that in the defaults and serves it on one thread's listener:
 ///
-///     provide { plasma.authz.Caller.Slot, AppChecks, AppHandlers, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
+///     provide { std.Log.Null, plasma.observe.TaggedLog, plasma.authz.Caller.Slot, AppChecks, AppHandlers, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
 ///         plasma.stack.serve_api_on(listener, api)?
 ///     }
 ///
@@ -16,7 +16,9 @@
 ///
 /// Blood binds a layer's `needs` where it is provided, so the defaults can't reach inside the
 /// app's own layers, and the app provides `plasma.authz.Caller.Slot` itself, before the handlers
-/// that read the caller. For the same reason, services every thread shares, such as
+/// that read the caller. It also provides `plasma.observe.TaggedLog` above its log sink, so the
+/// lines its handlers write join their request, or `plasma.observe.RequestContext.None` to leave
+/// them as they are. For the same reason, services every thread shares, such as
 /// `plasma.harden.RateLimitStore` and `plasma.observe.HttpMetrics`, are provided once around
 /// `plasma.host.serve_parallel`.
 namespace plasma.stack
@@ -87,7 +89,7 @@ pub struct ApiOptions {
 /// `std.sys.IoError` whose message starts with `configuration:`, so a shard has one failure type.
 /// Layers check their options before the shard accepts a connection, so under
 /// `plasma.host.serve_parallel` every shard stops at once and the server reports it once.
-pub fn serve_api_on(listener: std.os.Fd, api: ApiOptions) needs { http.Exchange, http.SseHub, http.Ticker, plasma.authz.Caller, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.health.HealthChecks, plasma.observe.HttpMetrics, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn serve_api_on(listener: std.os.Fd, api: ApiOptions) needs { http.Exchange, http.SseHub, http.Ticker, plasma.authz.Caller, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.health.HealthChecks, plasma.observe.HttpMetrics, plasma.observe.RequestContext, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     try {
         provide {
             plasma.compress.RequestDecompression(api.decompression),

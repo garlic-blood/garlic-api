@@ -109,7 +109,7 @@ pub layer NotesApp: http.App needs { plasma.authz.Caller, plasma.validation.Mess
 fn shard(listener: std.os.Fd) needs { plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.observe.HttpMetrics, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let api: plasma.stack.ApiOptions = plasma.stack.ApiOptions { contract: Notes.Http.contract(), authorization: Notes.authorization() }
     provide {
-        std.Log.Null, plasma.health.HealthChecks.None, plasma.authz.Caller.Slot,
+        std.Log.Null, plasma.observe.TaggedLog, plasma.health.HealthChecks.None, plasma.authz.Caller.Slot,
         NotesApp, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None,
     } {
         plasma.stack.serve_api_on(listener, api)?

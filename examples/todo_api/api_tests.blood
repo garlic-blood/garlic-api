@@ -537,7 +537,7 @@ test "the served stack: request logs and metrics, health probes, compression and
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        std.Log.Null, log.Ring(buf),
+        std.Log.Null, log.Ring(buf), plasma.observe.TaggedLog,
         plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
         plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
         plasma.compress.RequestDecompression(decompression()),

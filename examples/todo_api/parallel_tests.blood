@@ -44,6 +44,7 @@ priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation
     try {
         provide {
             std.Log.Null,
+            plasma.observe.RequestContext.None,
             plasma.authz.Caller.Slot,
             TodoChecks,
             TodosApp,

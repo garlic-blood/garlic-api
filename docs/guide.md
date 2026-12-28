@@ -363,6 +363,16 @@ plasma.harden.CorsOptions {
 
 `plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. `log.Stderr` prints a span's start and end as lines of their own, so with it set `spans: false` for one line per request, as the to-do example does; the line still carries the caller's trace id.
 
+`plasma.observe.TaggedLog` ties every other line written while a handler runs to its request, whoever writes it: the handler, the app's services, or a library such as `sql.SlowLog`. It wraps the app's `std.Log`, so nothing that logs needs to know about requests. A line without a span context gets the request's span (or the caller's trace when `spans` is off), with `http.request.method` and `http.route` in front of its own fields, and a span opened without a parent becomes a child of the request's span. `RequestLog` tells it which request is running through `plasma.observe.RequestContext`, so `RequestLog` and `plasma.stack.serve_api_on` need that service. Provide `TaggedLog` in each shard, above the log sink, since it holds the request its thread is handling, as `Caller.Slot` holds the caller. An app that doesn't tag its lines provides `plasma.observe.RequestContext.None` instead. Lines written outside a handler pass through unchanged, as do lines from an SSE stream or a body that keeps running after the handler returns.
+
+```blood
+provide { std.Log.Null, log.Stderr(log.Stderr.Config {}), plasma.observe.TaggedLog, plasma.authz.Caller.Slot, TodosApp, ... } {
+    plasma.stack.serve_api_on(listener, api)?
+}
+// In a handler: std.Log.info("created", [std.log.Field.Uint("id", id)])
+// prints the request's trace with http.request.method=POST http.route=/api/todos id=7.
+```
+
 `plasma.observe.RequestMetrics` times every request into `http_server_request_duration_seconds`, OpenTelemetry's `http.server.request.duration` histogram, labeled by method, route pattern and status, with .NET's buckets from 5 ms to 10 s. Unmatched paths share an empty route, so scanners can't add series. It records into `HttpMetrics`, which, like `RateLimitStore`, is provided once around `serve_parallel` so every thread shares it. `HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {})` takes a `metrics.Registry`, so the app's own counters and gauges go in the same registry. `plasma.observe.ServeMetrics("/metrics")` answers Prometheus scrapes from the request head, the way `MapPrometheusScrapingEndpoint` does. Provide `RequestMetrics` inside `RequestLog` and outside `Authorize` and the rate limits so their refusals count, and `ServeMetrics` outside `RequestMetrics` so scrapes don't. `ServeMetrics` is open to anyone who reaches the server, since `Authorize` only guards the API's routes, so use it on a port that isn't public. To put metrics behind a policy, serve `plasma.observe.metrics_response()` from an endpoint instead, as the to-do example does at `GET /api/admin/metrics` for the `admin` role:
 
 ```blood
@@ -518,7 +528,7 @@ let api: plasma.stack.ApiOptions = plasma.stack.ApiOptions {
     openapi: document,
 }
 provide {
-    std.Log.Null, log.Stderr(log.Stderr.Config {}),
+    std.Log.Null, log.Stderr(log.Stderr.Config {}), plasma.observe.TaggedLog,
     plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
     plasma.cache.OutputCache(api.contract, output_cache()),
     http.SseHub.None, http.Ticker.None,
@@ -681,13 +691,13 @@ provide { std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.Engl
 }
 
 fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, ... } fails { std.sys.IoError } {
-    provide { plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
+    provide { std.Log.Null, plasma.observe.TaggedLog, plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
         plasma.stack.serve_api_on(listener, api)?
     }
 }
 ```
 
-Both examples serve this way, with one thread per CPU the process may use, so `taskset` sets their size. A layer whose state lives in the layer itself, rather than in a shareable service, gets one copy per thread. That is what `plasma.authz.Caller.Slot` needs: it holds the caller of the request its thread is handling, so each thread provides its own. With the MCP endpoint on the same server, provide `mcp.http.Fanout.Memory` around the call. Each thread then provides `mcp.http.Relay` as its `http.Ticker` and serves with `tick_ms: .Some(mcp.http.RELAY_MS)`, so change notifications reach listen streams on every thread, as `examples/shared_server` does. On a 4-core orb, with `oha` on the same cores, the to-do API answers about 138k authenticated `GET`s a second on every core and 43k pinned to one.
+Both examples serve this way, with one thread per CPU the process may use, so `taskset` sets their size. A layer whose state lives in the layer itself, rather than in a shareable service, gets one copy per thread. That is what `plasma.authz.Caller.Slot` and `plasma.observe.TaggedLog` need: they hold the caller and the request their thread is handling, so each thread provides its own. With the MCP endpoint on the same server, provide `mcp.http.Fanout.Memory` around the call. Each thread then provides `mcp.http.Relay` as its `http.Ticker` and serves with `tick_ms: .Some(mcp.http.RELAY_MS)`, so change notifications reach listen streams on every thread, as `examples/shared_server` does. On a 4-core orb, with `oha` on the same cores, the to-do API answers about 138k authenticated `GET`s a second on every core and 43k pinned to one.
 
 ## Benchmarks
 
