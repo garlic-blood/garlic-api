@@ -419,9 +419,16 @@ priv struct Flight {
     request: u64,
 }
 
-/// Callers authenticated from a request head whose handler hasn't run yet. Past this many, the
-/// oldest are dropped and their handlers authenticate again, so a request whose body never
-/// arrives can't hold memory.
+/// Which request's caller [[Caller]] holds between its head and its handler.
+@derive(Copy, Eq)
+priv struct Parked {
+    flight: Flight = Flight { conn: 0, request: 0 },
+    held: bool = false,
+}
+
+/// Callers authenticated from a request head whose handler hasn't run yet, other than the one
+/// parked in [[Caller]]. Past this many, the oldest are dropped and their handlers authenticate
+/// again, so a request whose body never arrives can't hold memory.
 priv const MAX_PENDING: u64 = 4096
 
 /// `UseAuthentication()` plus `UseAuthorization()` for the API described by `contract`:
@@ -430,6 +437,11 @@ priv const MAX_PENDING: u64 = 4096
 /// runs, [[Caller]] holds the caller it authenticated. Provide it after `http.Exchange.FromApp`
 /// and the app's layers, with [[Caller.Slot]].
 ///
+/// The latest allowed request head parks its caller in [[Caller]] right away, so the usual
+/// request, whose handler runs next, hands the caller over without a lookup or another copy.
+/// When another request's handler runs first, the parked caller moves to a table until its own
+/// handler runs. Heads and handlers run on the serving thread, one at a time.
+///
 /// A `403` for missing scopes carries `WWW-Authenticate: Bearer error="insufficient_scope"`
 /// with the scopes the endpoint requires (RFC 6750), when the caller sent a bearer token.
 pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): http.Exchange needs { http.Exchange, plasma.auth.Authenticator, Caller } fails { ConfigError } {
@@ -437,6 +449,7 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
     let router: http.Router = served_routes()?
     let routes: RouteIndex = Plan.index(plan, router)?
     let pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>> = std.sync.Mutex.new(Map.new())
+    let parked: std.cell.Cell<Parked> = std.cell.Cell.new(Parked {})
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let flight: Flight = Flight { conn: meta.conn_id.raw(), request: meta.request_id }
@@ -459,23 +472,27 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
         if verdict is .Reply(_) {
             forget(pending, flight)
         } else {
-            std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
-                if m.len() >= MAX_PENDING { m = Map.new() }
-                m.insert(flight, caller.clone())
-            })
+            unpark(pending, parked)
+            Caller.set(caller)
+            parked.set(Parked { flight, held: true })
         }
         verdict
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let flight: Flight = Flight { conn: meta.conn_id.raw(), request: meta.request_id }
-        let taken: Option<Option<plasma.core.Principal>> = std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, Option<Option<plasma.core.Principal>>>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| -> Option<Option<plasma.core.Principal>> { m.remove(flight) })
-        let caller: Option<plasma.core.Principal> = match taken {
-            .Some(c) => c,
-            // Dropped past MAX_PENDING: the head was allowed, so only the caller is missing.
-            .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None },
+        // Usually [[Caller]] already holds this request's caller, parked by its head.
+        if parked.get() != (Parked { flight, held: true }) {
+            unpark(pending, parked)
+            let taken: Option<Option<plasma.core.Principal>> = std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, Option<Option<plasma.core.Principal>>>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| -> Option<Option<plasma.core.Principal>> { m.remove(flight) })
+            let caller: Option<plasma.core.Principal> = match taken {
+                .Some(c) => c,
+                // Dropped past MAX_PENDING: the head was allowed, so only the caller is missing.
+                .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None },
+            }
+            Caller.set(caller)
         }
-        Caller.set(caller)
+        parked.set(Parked {})
         let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
         Caller.set(.None)
         out
@@ -495,6 +512,18 @@ priv fn served_routes() -> http.Router needs { http.Exchange } fails { ConfigErr
 priv fn reply(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight, move res: http.Response) -> http.ExchangeHeadVerdict {
     forget(pending, flight)
     http.ExchangeHeadVerdict.Reply(move res)
+}
+
+/// Moves the caller parked in [[Caller]], if any, to `pending` until its handler runs.
+priv fn unpark(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, parked: std.cell.Cell<Parked>) needs { Caller } {
+    let p: Parked = parked.get()
+    if !p.held { return }
+    let caller: Option<plasma.core.Principal> = Caller.find()
+    std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
+        if m.len() >= MAX_PENDING { m = Map.new() }
+        m.insert(p.flight, caller.clone())
+    })
+    parked.set(Parked {})
 }
 
 priv fn forget(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight) {

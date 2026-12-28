@@ -208,3 +208,67 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
         assert seen.shards.len() == SHARDS
     }
 }
+
+/// Reads `cli` until the server closes it, and returns the answer's status and body.
+priv fn read_answer(cli: std.os.Fd) -> (u16, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(cli, mut rx, 4096)? == 0 { break }
+    }
+    let text: str = rx.to_str() ?? ""
+    let bytes: [u8] = text
+    let status: u64 = if bytes.len() >= 12 { (try std.num.parse_u64(text[9..12].clone())).ok() ?? 0 } else { 0 }
+    let parts: Vec<str> = std.text.split(text, "\r\n\r\n")
+    (status.to_u16(), if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" })
+}
+
+/// Ada's head arrives, then Bob's whole request is handled, then Ada's body: the order a slow
+/// upload and a quick request on another connection take.
+priv fn overlap(port: u16, ada: str, bob: str) -> ((u16, str), (u16, str)) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    wait_ready(port)?
+    let body: str = "{\"title\":\"slow upload\"}"
+    let a: std.os.Fd = std.sys.Net.connect(loopback(port), .None)?
+    defer { std.sys.Net.close_quiet(move a) }
+    std.sys.Net.send(a, std.bytes.of_str("POST /api/todos HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $ada\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"))?
+    // Long enough for the server to check Ada's head.
+    std.time.sleep(std.time.millis(100))
+    let quick: Answer = post_todo(port, bob, "quick")?
+    std.sys.Net.send(a, std.bytes.of_str(body))?
+    let slow: (u16, str) = read_answer(a)?
+    (slow, (quick.status, quick.body))
+}
+
+test "a request handled between another's head and its body doesn't take that caller" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    let proxy: plasma.harden.ForwardedOptions = forwarding()
+    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
+        TodoStore.Memory, plasma.validation.Messages.English,
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
+        Fleet.Live,
+    } {
+        let probe: std.os.Fd = http.listen(0)?
+        let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port != 0
+        let ada: str = token("ada", [], ["todos:write"])?
+        let bob: str = token("bob", [], ["todos:write"])?
+        let (slow, quick): ((u16, str), (u16, str)) = scope {
+            // One shard, so both connections share one Authorize and one Caller.
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
+            let client: std.tasks.Task<((u16, str), (u16, str)), std.sys.IoError> = fork {
+                defer { Fleet.stop() }
+                overlap(port, ada, bob)?
+            }
+            let driven: Result<((u16, str), (u16, str)), std.sys.IoError> = std.tasks.Task.join(move client)
+            let served: Result<(), std.sys.IoError> = std.tasks.Task.join(move server)
+            if served is .Err(e) { fail e }
+            driven?
+        }
+        assert quick.0 == 201 && quick.1.contains("\"title\":\"quick\"") && quick.1.contains("bob")
+        assert slow.0 == 201 && slow.1.contains("\"title\":\"slow upload\"") && slow.1.contains("ada") && !slow.1.contains("bob")
+    }
+}
