@@ -1,0 +1,122 @@
+namespace plasma.observe
+
+/// Buckets that split 1.25 ms from 2.5 ms, so tests see which bucket each request landed in.
+priv fn test_metrics() -> HttpMetricsOptions { HttpMetricsOptions { buckets: [0.001, 0.002, 0.005] } }
+
+/// The duration series of `route` answered with `status`, from the registry's own families, or
+/// an empty one.
+priv fn series(reg: metrics.Registry, route: str, status: str) -> metrics.HistogramSnapshot {
+    for f in reg.gather() {
+        if f.name != REQUEST_DURATION { continue }
+        for h in f.histograms {
+            let route_seen: bool = false
+            let status_seen: bool = false
+            for l in h.labels {
+                if l.name == "http_route" && l.value == route { route_seen = true }
+                if l.name == "http_response_status_code" && l.value == status { status_seen = true }
+            }
+            if route_seen && status_seen { return h.snapshot.clone() }
+        }
+    }
+    metrics.HistogramSnapshot { bounds: [], cumulative_counts: [], count: 0, sum: 0.0 }
+}
+
+test "requests are timed by method, route and status, refusals and unmatched paths included" {
+    let reg: metrics.Registry = metrics.Registry.new()
+    defer reg.close()
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, HttpMetrics.Registry(move reg.share(), test_metrics()),
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RefuseBlocked, RequestMetrics,
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        // Every request arrives at ARRIVAL, and the simulated clock only moves on: each
+        // `/items` call adds 1.25 ms, so the second one takes 2.5 ms.
+        std.sim.ClockCtrl.set_mono(ARRIVAL)
+        assert srv.call(http.TestReq.get("/blocked")).status == 401
+        assert srv.call(http.TestReq.get("/nowhere/7")).status == 404
+        assert srv.call(http.TestReq.get("/nowhere/8")).status == 404
+        assert srv.call(http.TestReq.get("/broken")).status == 503
+        assert srv.call(http.TestReq.get("/items/7")).status == 200
+        assert srv.call(http.TestReq.get("/items/8?x=1")).status == 200
+    }
+    let items: metrics.HistogramSnapshot = series(reg, "/items/{id}", "200")
+    assert items.count == 2
+    assert std.f64.abs(items.sum - 0.00375) < 0.000_000_001
+    // Cumulative, without +Inf: none by 1 ms, the 1.25 ms one by 2 ms, both by 5 ms.
+    assert items.cumulative_counts == [0, 1, 2]
+    let blocked: metrics.HistogramSnapshot = series(reg, "/blocked", "401")
+    assert blocked.count == 1 && blocked.sum == 0.0
+    // Both unmatched paths share the empty route.
+    assert series(reg, "", "404").count == 2
+    assert series(reg, "/broken", "503").count == 1
+    let text: str = reg.export_prometheus()
+    assert text.contains("# TYPE http_server_request_duration_seconds histogram\n")
+    assert text.contains("http_server_request_duration_seconds_count{http_request_method=\"GET\",http_route=\"/blocked\",http_response_status_code=\"401\"} 1\n")
+    assert text.contains("http_server_request_duration_seconds_bucket{http_request_method=\"GET\",http_route=\"/items/{id}\",http_response_status_code=\"200\",le=\"0.002\"} 1\n")
+    assert !text.contains("/nowhere")
+}
+
+test "the scrape endpoint exports the app's own metrics too, and scrapes aren't counted" {
+    let reg: metrics.Registry = metrics.Registry.new()
+    defer reg.close()
+    let created: metrics.Counter = reg.counter("todos_created", "To-dos created.")?
+    defer created.close()
+    created.add(3)
+    provide {
+        std.sim.SimClockStore(), std.sim.SimClock, HttpMetrics.Registry(move reg.share(), test_metrics()),
+        LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RequestMetrics, ServeMetrics("/metrics"),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/items/1")).status == 200
+        let res: http.TestRes = srv.call(http.TestReq.get("/metrics"))
+        assert res.status == 200
+        assert res.content_type() == .Some("text/plain; version=0.0.4; charset=utf-8")
+        assert res.header("Cache-Control") == .Some("no-store")
+        let body: str = res.body_text()?
+        assert body.contains("todos_created 3\n")
+        assert body.contains("http_server_request_duration_seconds_count{http_request_method=\"GET\",http_route=\"/items/{id}\",http_response_status_code=\"200\"} 1\n")
+        let again: str = srv.call(http.TestReq.get("/metrics")).body_text()?
+        assert !again.contains("http_route=\"\"")
+        assert srv.call(http.TestReq.head("/metrics")).status == 200
+        // Other methods and paths go on to the app.
+        assert srv.call(http.TestReq.post("/metrics")).status == 404
+        assert srv.call(http.TestReq.get("/metrics/x")).status == 404
+    }
+}
+
+test "the store refuses buckets out of order and a registry that already has the histogram" {
+    let reg: metrics.Registry = metrics.Registry.new()
+    defer reg.close()
+    let unordered: Result<str, metrics.Error> = try {
+        provide { HttpMetrics.Registry(move reg.share(), HttpMetricsOptions { buckets: [0.5, 0.1] }) } { "started" }
+    }
+    assert unordered.is_err()
+    let first: Result<str, metrics.Error> = try {
+        provide { HttpMetrics.Registry(move reg.share(), HttpMetricsOptions {}) } { "started" }
+    }
+    assert first == .Ok("started")
+    let second: Result<str, metrics.Error> = try {
+        provide { HttpMetrics.Registry(move reg.share(), HttpMetricsOptions {}) } { "started" }
+    }
+    assert second.is_err()
+}
+
+/// One request to `/items/1` through a freshly built stack around the store provided outside, as
+/// each thread of `plasma.host.serve_parallel` builds its own.
+priv fn through_own_stack() -> u16 needs { HttpMetrics, std.sim.ClockCtrl, std.sys.Clock } fails { http.RouteConflict } {
+    provide { LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RequestMetrics } {
+        let srv: http.TestServer = http.TestServer.new()?
+        srv.call(http.TestReq.get("/items/1")).status
+    }
+}
+
+test "stacks built per thread record into one shared histogram" {
+    let reg: metrics.Registry = metrics.Registry.new()
+    defer reg.close()
+    provide { std.sim.SimClockStore(), std.sim.SimClock, HttpMetrics.Registry(move reg.share(), test_metrics()) } {
+        assert through_own_stack()? == 200
+        assert through_own_stack()? == 200
+        assert through_own_stack()? == 200
+    }
+    assert series(reg, "/items/{id}", "200").count == 3
+}

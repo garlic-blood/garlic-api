@@ -320,7 +320,23 @@ plasma.harden.CorsOptions {
 
 ### Request logs and traces
 
-`plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. `log.Stderr` prints a span's start and end as lines of their own, so with it set `spans: false` for one line per request, as the to-do example does; the line still carries the caller's trace id. Metrics aren't recorded yet.
+`plasma.observe.RequestLog(plasma.observe.RequestLogOptions {})` writes one line per request to `std.Log`, such as `GET /api/todos/7 200 in 1.250 ms`, and wraps the request in a span named after its route, `GET /api/todos/{id}`, with OpenTelemetry's HTTP attributes (`http.request.method`, `url.path`, `http.route`, `http.response.status_code`). A request with a `traceparent` header continues the caller's trace. The line carries the span's context, so a backend links them. `5xx` answers are logged at `Error` and their span marked failed. Paths go out without their query, and only headers listed in `request_headers` are recorded, never `Authorization`, `Cookie` or `X-API-Key`. Provide it last, outside every other layer, so refusals from `Authorize` and the rate limits are logged too, and put a `log` layer beneath it: `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` for an OpenTelemetry collector. `log.Stderr` prints a span's start and end as lines of their own, so with it set `spans: false` for one line per request, as the to-do example does; the line still carries the caller's trace id.
+
+`plasma.observe.RequestMetrics` times every request into `http_server_request_duration_seconds`, OpenTelemetry's `http.server.request.duration` histogram, labeled by method, route pattern and status, with .NET's buckets from 5 ms to 10 s. Unmatched paths share an empty route, so scanners can't add series. It records into `HttpMetrics`, which, like `RateLimitStore`, is provided once around `serve_parallel` so every thread shares it. `HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {})` takes a `metrics.Registry`, so the app's own counters and gauges go in the same registry. `plasma.observe.ServeMetrics("/metrics")` answers Prometheus scrapes from the request head, the way `MapPrometheusScrapingEndpoint` does. Provide `RequestMetrics` inside `RequestLog` and outside `Authorize` and the rate limits so their refusals count, and `ServeMetrics` outside `RequestMetrics` so scrapes don't. There anyone who reaches the server can read the metrics; to require credentials, provide `ServeMetrics` inside `Authorize` instead, and scrapes are then counted too:
+
+```blood
+let registry: metrics.Registry = metrics.Registry.new()
+defer registry.close()
+provide { plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}) } {
+    plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener) }?
+}
+
+// Each shard's stack: ...the app, Authorize and rate limits, then
+//     plasma.observe.RequestMetrics,
+//     plasma.observe.ServeMetrics("/metrics"),
+//     plasma.observe.RequestLog(plasma.observe.RequestLogOptions {}),
+// around plasma.host.serve_on(listener).
+```
 
 ### Health checks
 
@@ -600,4 +616,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Multiple authentication schemes on one API, Server-Sent Events results, API versioning, configuration binding and metrics come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+Multiple authentication schemes on one API, Server-Sent Events results, API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

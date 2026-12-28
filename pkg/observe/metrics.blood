@@ -1,0 +1,100 @@
+/// Request metrics: [[RequestMetrics]] times every request into [[HttpMetrics]], and
+/// [[ServeMetrics]] answers a Prometheus scrape, like the OpenTelemetry ASP.NET Core
+/// instrumentation with `MapPrometheusScrapingEndpoint`. Built on the `metrics` package.
+namespace plasma.observe
+
+/// Where request metrics are kept, for the whole process.
+pub struct HttpMetricsOptions {
+    /// Upper bounds of the duration buckets, in seconds. By default the ones .NET uses for
+    /// `http.server.request.duration`, from 5 ms to 10 s.
+    pub buckets: Vec<f64> = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0],
+}
+
+/// The histogram [[HttpMetrics.Registry]] records into, OpenTelemetry's
+/// `http.server.request.duration` under Prometheus naming.
+pub const REQUEST_DURATION: str = "http_server_request_duration_seconds"
+
+/// Request durations and their export. Provide one for the whole process, around
+/// `plasma.host.serve_parallel`, so every server thread records into the same histogram.
+pub shareable service HttpMetrics {
+    /// Records one request that took `seconds`. `route` is the pattern it matched, or `""`;
+    /// `status` is `0` for an aborted request.
+    fn record(method: str, route: str, status: u16, seconds: f64)
+
+    /// Every metric in the registry, as Prometheus text.
+    fn export() -> str
+}
+
+/// Records into [[REQUEST_DURATION]] in `registry`, labeled `http_request_method`, `http_route`
+/// and `http_response_status_code`. Pass a share of the registry the app keeps its own metrics
+/// in, and [[ServeMetrics]] exports those too. Fails when `registry` already has that metric or
+/// the buckets aren't strictly increasing.
+pub layer HttpMetrics.Registry(move registry: metrics.Registry, options: HttpMetricsOptions): HttpMetrics fails { metrics.Error } {
+    defer metrics.Registry.close(move registry)
+    let duration: metrics.HistogramVec = duration_histogram(registry, options)?
+    defer metrics.HistogramVec.close(move duration)
+
+    fn record(method: str, route: str, status: u16, seconds: f64) {
+        let code: str = if status == 0 { "" } else { "$status" }
+        // The labels always match the histogram's, so this can't fail.
+        duration.observe([method.clone(), route.clone(), code], seconds) ?? ()
+    }
+
+    fn export() -> str { registry.export_prometheus() }
+}
+
+/// Times every request from when its head arrived until its answer is ready, and records it in
+/// [[HttpMetrics]] under its method, route pattern and status. Unmatched paths share the empty
+/// route, so scanners can't add series. Provide it outside every layer that answers early, such
+/// as `plasma.authz.Authorize` and the rate limits, so their refusals count too, and inside
+/// `RequestLog`. A streamed answer counts when it starts.
+pub layer RequestMetrics: http.Exchange needs { http.Exchange, HttpMetrics, std.sys.Clock } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match http.Exchange.check_head(meta, req) {
+            .Reply(res) => {
+                // Refused from its head: `handle` never runs, so record it here.
+                record_request(meta, req, res.status)
+                http.ExchangeHeadVerdict.Reply(res)
+            },
+            other => other,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let outcome: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        record_request(meta, req, outcome_status(outcome))
+        outcome
+    }
+    ..
+}
+
+priv fn duration_histogram(registry: metrics.Registry, options: HttpMetricsOptions) -> metrics.HistogramVec fails { metrics.Error } {
+    registry.histogram_vec(
+        REQUEST_DURATION,
+        "Duration of HTTP server requests.",
+        ["http_request_method", "http_route", "http_response_status_code"],
+        options.buckets,
+    )?
+}
+
+priv fn record_request(meta: http.RequestMeta, req: http.Request, status: u16) needs { HttpMetrics, std.sys.Clock } {
+    let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns)
+    HttpMetrics.record(method_name(req.method()), route_of(req), status, elapsed_ns.to_f64() / 1_000_000_000.0)
+}
+
+/// Answers `GET` and `HEAD` on `path`, such as `/metrics`, with [[HttpMetrics]] as Prometheus
+/// text, from the request head. Provide it outside [[RequestMetrics]] so scrapes aren't counted.
+/// There anyone who reaches the server can read it: to require credentials, provide it inside
+/// `plasma.authz.Authorize` instead, where scrapes count too.
+pub layer ServeMetrics(path: str): http.Exchange needs { http.Exchange, HttpMetrics } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !(req.method() is .Get || req.method() is .Head) || !std.bytes.eq(req.path(), std.bytes.of_str(path)) {
+            return http.Exchange.check_head(meta, req)
+        }
+        let res: http.Response = http.Response.text(200, HttpMetrics.export())
+            .with_content_type(metrics.CONTENT_TYPE_PROMETHEUS)
+            .with_header("Cache-Control", "no-store")
+        http.ExchangeHeadVerdict.Reply(res)
+    }
+    ..
+}

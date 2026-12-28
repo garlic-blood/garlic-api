@@ -1,10 +1,11 @@
 /// `plasma.observe`: request logging and tracing (.NET's `UseHttpLogging` and the OpenTelemetry
-/// ASP.NET Core instrumentation) on `std.Log`. The `log` package writes it to stderr or files, or
-/// exports it over OTLP.
+/// ASP.NET Core instrumentation) on `std.Log`, and request metrics on `metrics` with a Prometheus
+/// scrape endpoint. The `log` package writes logs to stderr or files, or exports them over OTLP.
 Package {
     name: "plasma.observe"
     version: "0.1.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
     ]
 }
