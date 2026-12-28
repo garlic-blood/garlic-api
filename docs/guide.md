@@ -17,7 +17,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.1 documents with JSON Schemas and security from the authorization rules, and the `Serve` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
-| `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. |
+| `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
 
 Services are wired with Blood layers and `provide`; there is no dependency injection container.
 
@@ -366,18 +366,18 @@ provide { plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.obse
 
 ## Databases
 
-The [`orm`](https://github.com/dbettin/blood-orm) package gives an app typed models, queries and relations, migrations generated from the models, and checked SQL, on Blood's `sql.Db`. `plasma.orm` fits it into the app the way EF Core fits into ASP.NET Core:
+The [`orm`](https://github.com/dbettin/blood-orm) package gives an app typed models, queries and relations, migrations generated from the models, and checked SQL, on Blood's `sql.Db`. `plasma.orm`, which ships in blood-orm next to the ORM, fits it into the app the way EF Core fits into ASP.NET Core:
 
 | .NET 11 | Blood |
 |---|---|
-| `AddDbContext<T>(o => o.UseNpgsql(...))` | `provide { sql.pg.Pooled(pool) }` around the server, from `sql.pg.Pool.open_url(url)?` |
+| `AddDbContext<T>(o => o.UseNpgsql(...))` | `provide { pg.sql.Pooled(pool) }` around the server, from `pg.sql.Pool.open_url(url)?` |
 | a `DbContext` or repository injected into handlers | a service such as `TodoRepo`, and a layer `TodoRepo.Sql: TodoRepo needs { sql.Db }` |
 | `context.Database.Migrate()` at startup | `plasma.orm.start(migrations(), .Migrate)` before serving; `.Verify` refuses to start with pending migrations |
 | `dotnet ef migrations add AddDue` | `orm.new_migration(files, "add_due", models())`, from the app's `migrate new` command |
 | `AddDbContextCheck<T>()` | `plasma.orm.DatabaseHealth(migrations())`, or `plasma.orm.database_check(...)` in your own `HealthChecks` layer |
 | `DbUpdateException` handling | `plasma.orm.answer(try repo_call())?` in a handler that `fails { plasma.orm.DatabaseError }` |
 
-`start` also refuses a database whose applied migrations were edited, or that has migrations the build doesn't know, which happens when an older build is deployed against a newer database. Readiness is `Unhealthy` while the database doesn't answer and `Degraded` while migrations are pending. A handler's database failure answers `404` for `NotFound`, `409` for a constraint, `503` when the database is down, busy or slow, and `500` otherwise, with no detail. `sql.Db` isn't `shareable`, so with `serve_parallel` each thread opens its own pool. [`examples/todo_db`](../examples/todo_db) is a complete API on PostgreSQL.
+`start` also refuses a database whose applied migrations were edited, or that has migrations the build doesn't know, which happens when an older build is deployed against a newer database. Readiness is `Unhealthy` while the database doesn't answer and `Degraded` while migrations are pending. A handler's database failure answers `404` for `NotFound`, `409` for a constraint, `503` when the database is down, busy or slow, and `500` otherwise, with no detail. `sql.Db` isn't `shareable`, so with `serve_parallel` each thread opens its own pool. blood-orm's [`examples/todo_db`](https://github.com/dbettin/blood-orm/tree/main/examples/todo_db) is a complete API on PostgreSQL.
 
 ## Caching
 

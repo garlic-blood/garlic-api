@@ -17,7 +17,7 @@ Routing, parameter binding, typed results and route groups come from Blood's `@d
 - **`plasma.health`**, **`plasma.observe`** and **`plasma.compress`**: health probes, request logs, traces and metrics, and compression.
 - **`plasma.host`**: several HTTP surfaces on one server, and one thread per core.
 - **`plasma.core`** and **`plasma.results`**: the caller (`Principal`) and the `NotFound`, `BadRequest`, `Forbidden` and `Conflict` results.
-- **`plasma.forms`**, **`plasma.web`** and **`plasma.orm`**: uploads, HTML pages with [blood-web](https://github.com/anomalyco/blood-web), and databases with [blood-orm](https://github.com/dbettin/blood-orm).
+- **`plasma.forms`** and **`plasma.web`**: uploads, and HTML pages with [blood-web](https://github.com/anomalyco/blood-web). For databases, `plasma.orm` ships with [blood-orm](https://github.com/dbettin/blood-orm).
 
 ## Installation
 
