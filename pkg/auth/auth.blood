@@ -9,7 +9,8 @@
 /// Three schemes ship. [[Authenticator.JwtBearer]] is .NET's `AddJwtBearer` with one signing
 /// key: it verifies HMAC or Ed25519 JWTs with Blood's `jwt` package (pinned algorithm, required
 /// `exp`, `iss`, `aud` and `sub`, a small clock skew). [[Authenticator.JwtBearerKeys]] verifies
-/// RS256, PS256, ES256 and EdDSA tokens from an identity provider's keys (see `keys.blood`).
+/// RS256/384, PS256/384, ES256/384 and EdDSA tokens from an identity provider's keys (see
+/// `plasma.jose`).
 /// [[Authenticator.ApiKeys]] is for service-to-service keys compared in constant time. Handlers
 /// that need the caller read it with [[user]].
 namespace plasma.auth
@@ -129,7 +130,7 @@ pub layer Authenticator.JwtBearer(move key: jwt.VerifyingKey, options: JwtBearer
     }
 }
 
-/// Validates `Authorization: Bearer` JWTs signed with RS256, PS256, ES256 or EdDSA by a key
+/// Validates `Authorization: Bearer` JWTs signed with RS256, RS384, PS256, PS384, ES256, ES384 or EdDSA by a key
 /// from `plasma.jose.JwtKeys`: identity providers such as Entra ID, Auth0, Okta or Keycloak,
 /// whose keys `plasma.jwks.Discover` fetches. The token's `kid` picks the key and each key
 /// pins its algorithm. The claims are checked as [[Authenticator.JwtBearer]] checks them.

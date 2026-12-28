@@ -109,17 +109,17 @@ test "API key digests are taken once, when the layer is provided" {
     assert made[1].principal.subject == "two"
 }
 
-test "JwtBearerKeys accepts PyJWT's RS256, PS256 and ES256 access tokens and refuses ID tokens" {
+test "JwtBearerKeys accepts PyJWT's RSA, PSS, ECDSA and EdDSA access tokens and refuses ID tokens" {
     let keys: Vec<plasma.jose.JwtKey> = plasma.jose.jwk_set(JWKS_V1)?
     let options: JwtBearerOptions = JwtBearerOptions { issuer: FIX_ISSUER, audience: FIX_AUDIENCE, token_type: .Some("at+jwt") }
     provide { std.sys.Clock.Fixed, plasma.jose.JwtKeys.Static(keys), Authenticator.JwtBearerKeys(options), AuthProbeLive, AuthProbe.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
-        for token in [RS256_TOKEN, PS256_TOKEN, ES256_TOKEN, EDDSA_TOKEN] {
+        for token in [RS256_TOKEN, RS384_TOKEN, PS256_TOKEN, PS384_TOKEN, ES256_TOKEN, ES384_TOKEN, EDDSA_TOKEN] {
             let me = srv.call(http.TestReq.get("/me").bearer(token))
             assert me.status == 200
             assert me.body_text()? == r#"["Bearer","https://login.example.com","ada"] roles= scopes=todos:read,todos:write iss=https://login.example.com,aud=api://todo,sub=ada,iat=0,exp=4102444800,email_verified=true,tenant_id=42,ratio=1.5,address={"country":"NZ"},groups=a,groups=7"#
         }
-        for token in [ID_TOKEN, NO_SUB_TOKEN, EMPTY_SUB_TOKEN, FORGED_TOKEN, CONFUSED_ALG_TOKEN, ROTATED_TOKEN, WRONG_AUD_TOKEN] {
+        for token in [ID_TOKEN, NO_SUB_TOKEN, EMPTY_SUB_TOKEN, FORGED_TOKEN, CONFUSED_ALG_TOKEN, CONFUSED_HASH_TOKEN, ROTATED_TOKEN, WRONG_AUD_TOKEN] {
             let res = srv.call(http.TestReq.get("/me").bearer(token))
             assert res.status == 401 && res.header("WWW-Authenticate") == .Some("Bearer error=\"invalid_token\"")
         }

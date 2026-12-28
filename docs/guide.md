@@ -8,7 +8,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.results` | `NotFound`, `BadRequest`, `Forbidden` and `Conflict` error results. |
 | `plasma.validation` | The `Validate` trait, `Errors` rules and validation problem responses. |
 | `plasma.auth` | `Authenticator` (JWT bearer, API keys), `CurrentUser`, and OAuth protected resource metadata (RFC 9728). |
-| `plasma.jose` | RS256, PS256, ES256 and EdDSA token verification, JWK Sets, and the `JwtKeys` key source. It can't reach the network. |
+| `plasma.jose` | RS256, RS384, PS256, PS384, ES256 (P-256), ES384 (P-384) and EdDSA token verification, JWK Sets, and the `JwtKeys` key source. It can't reach the network. |
 | `plasma.jwks` | Key sources that fetch an identity provider's keys, by JWK Set URL or OpenID Connect discovery, with caching. The only authentication package that reaches the network. |
 | `plasma.authz` | Policies, endpoint rules and the `Authorize` middleware. |
 | `plasma.harden` | `Cors`, `SecurityHeaders`, the loopback origin check, forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts. |
@@ -185,7 +185,7 @@ GET     /api/todos/{id}  authenticated
 Three authentication schemes ship:
 
 - `plasma.auth.Authenticator.JwtBearer(key, options)` checks an HMAC or Ed25519 signature with Blood's `jwt` package and accepts only the key's own algorithm, so `alg: none` and algorithm-confusion tokens fail.
-- `plasma.auth.Authenticator.JwtBearerKeys(options)` checks RS256, PS256, ES256 and EdDSA signatures, the algorithms identity providers such as Entra ID, Auth0, Okta and Keycloak sign with. The token's `kid` picks a key from a `plasma.jose.JwtKeys` source, and each key accepts only its own algorithm.
+- `plasma.auth.Authenticator.JwtBearerKeys(options)` checks RS256, RS384, PS256, PS384, ES256, ES384 and EdDSA signatures, the algorithms identity providers such as Entra ID, Auth0, Okta and Keycloak sign with. The token's `kid` picks a key from a `plasma.jose.JwtKeys` source, and each key accepts only its own algorithm.
 - `plasma.auth.Authenticator.ApiKeys(options)` reads `X-API-Key` and compares SHA-256 digests in constant time against every known key. It hashes the keys once, when the layer is provided, and keeps only the digests. A missing or unknown key gets `WWW-Authenticate: ApiKey header="X-API-Key"`.
 
 Both JWT schemes require `exp`, the configured `iss` and `aud`, and a non-empty `sub`, and allow 60 seconds of clock skew. A token without `sub` is refused, since the caller's identity rests on it. Set `token_type: .Some("at+jwt")` to also require that header (RFC 9068, compared without case or an `application/` prefix), so an ID token, which can share the issuer, audience and keys, is refused. Turn it on only when your issuer types its access tokens that way: Entra ID and Google don't, which is why it's off by default. The to-do example turns it on. Roles come from the `roles` claim, scopes from `scope` (space-separated) or `scp`, and other claims are kept on the principal: strings as their text, and numbers, booleans and objects as their JSON text, so `email_verified: true` becomes `("email_verified", "true")`. A refused token gets `WWW-Authenticate: Bearer error="invalid_token"`, and the reason it failed stays on the server.

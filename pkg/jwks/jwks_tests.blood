@@ -77,14 +77,14 @@ test "keys are cached, and an unknown kid fetches again at most once per refetch
 test "old keys are fetched again, and a failed fetch keeps the last keys that worked" {
     provide { std.sys.Clock.Test, FakeWeb, Fetch(KEYS_URL, Options { max_age_secs: 3600, min_refetch_secs: 300 }) } {
         WebControl.serve(KEYS_URL, JWKS_V1)
-        assert plasma.jose.JwtKeys.find(.None).len() == 4
+        assert plasma.jose.JwtKeys.find(.None).len() == 7
         advance(3600)
         WebControl.serve(KEYS_URL, "not json")
         assert kids(plasma.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
         assert WebControl.asked().len() == 2
         advance(300)
         WebControl.serve(KEYS_URL, JWKS_V2)
-        assert plasma.jose.JwtKeys.find(.None).len() == 5
+        assert plasma.jose.JwtKeys.find(.None).len() == 8
         assert WebControl.asked().len() == 3
     }
 }

@@ -22,11 +22,12 @@ priv fn refusal(token: str, keys: Vec<JwtKey>) -> str {
 test "a JWK Set keeps signing keys and pins each to one algorithm" {
     let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
     // The encryption key (`use: enc`) and the symmetric `oct` key are skipped.
-    assert [k.kid.clone() ?? "" for k in keys] == ["rsa-1", "rsa-pss", "ec-1", "ed-1"]
-    assert [k.algorithm for k in keys] == [JwsAlgorithm.RS256, JwsAlgorithm.PS256, JwsAlgorithm.ES256, JwsAlgorithm.EdDSA]
+    assert [k.kid.clone() ?? "" for k in keys] == ["rsa-1", "rsa-pss", "ec-1", "ed-1", "rsa-384", "rsa-pss384", "ec-384"]
+    // The P-384 key has no `alg`, so its curve pins it to ES384.
+    assert [k.algorithm for k in keys] == [JwsAlgorithm.RS256, JwsAlgorithm.PS256, JwsAlgorithm.ES256, JwsAlgorithm.EdDSA, JwsAlgorithm.RS384, JwsAlgorithm.PS384, JwsAlgorithm.ES384]
     // An RSA key without `alg`, as Entra ID publishes them, is pinned to RS256.
     let v2: Vec<JwtKey> = jwk_set(JWKS_V2)?
-    assert v2[4].kid == .Some("rsa-2") && v2[4].algorithm == .RS256
+    assert v2[7].kid == .Some("rsa-2") && v2[7].algorithm == .RS256
     // Unsupported curves, short RSA moduli and garbage are skipped rather than failing the set.
     let odd: Vec<JwtKey> = jwk_set(r#"{"keys":[{"kty":"EC","crv":"P-384","x":"AA","y":"AA"},{"kty":"RSA","n":"AQAB","e":"AQAB"},{"kty":"OKP","crv":"Ed25519","x":"not base64!"},"x"]}"#)?
     assert odd.is_empty()
@@ -34,7 +35,7 @@ test "a JWK Set keeps signing keys and pins each to one algorithm" {
     assert bad.is_err()
 }
 
-test "tokens signed by PyJWT with RS256, PS256, ES256 and EdDSA verify" {
+test "tokens signed by PyJWT with every supported algorithm verify" {
     let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
     for (token, alg, kid) in [
         (RS256_TOKEN, JwsAlgorithm.RS256, "rsa-1"),
@@ -43,6 +44,11 @@ test "tokens signed by PyJWT with RS256, PS256, ES256 and EdDSA verify" {
         (ES256_HIGH_R_TOKEN, JwsAlgorithm.ES256, "ec-1"),
         (ES256_ZERO_LEAD_TOKEN, JwsAlgorithm.ES256, "ec-1"),
         (EDDSA_TOKEN, JwsAlgorithm.EdDSA, "ed-1"),
+        (RS384_TOKEN, JwsAlgorithm.RS384, "rsa-384"),
+        (PS384_TOKEN, JwsAlgorithm.PS384, "rsa-pss384"),
+        (ES384_TOKEN, JwsAlgorithm.ES384, "ec-384"),
+        (ES384_HIGH_R_TOKEN, JwsAlgorithm.ES384, "ec-384"),
+        (ES384_ZERO_LEAD_TOKEN, JwsAlgorithm.ES384, "ec-384"),
         (MEDIA_TYPE_TOKEN, JwsAlgorithm.RS256, "rsa-1"),
     ] {
         let v: Verified = verify(token, keys, policy(1000))?
@@ -66,6 +72,9 @@ test "forged, tampered, re-encoded and algorithm-confused tokens are refused" {
     // A PSS signature under the RS256 key's kid, and a PKCS #1 one under the PS256 key's kid.
     assert refusal(CONFUSED_ALG_TOKEN, keys) == failing
     assert refusal(CONFUSED_ALG_TOKEN_2, keys) == failing
+    // SHA-384 under the RS256 key's kid, and a P-256 signature under the P-384 key's kid.
+    assert refusal(CONFUSED_HASH_TOKEN, keys) == failing
+    assert refusal(CONFUSED_CURVE_TOKEN, keys) == failing
     // A token whose kid names a key the source doesn't have.
     assert refusal(ROTATED_TOKEN, keys) == failing
     assert refusal(RS256_TOKEN, []) == failing
@@ -109,7 +118,7 @@ test "the static key source returns the keys a kid may name" {
     provide { JwtKeys.Static(keys) } {
         assert [k.kid.clone() ?? "" for k in JwtKeys.find(.Some("ec-1"))] == ["ec-1"]
         assert JwtKeys.find(.Some("nope")).is_empty()
-        assert JwtKeys.find(.None).len() == 4
+        assert JwtKeys.find(.None).len() == 7
     }
     // A key without a kid may have signed any token.
     provide { JwtKeys.Static(unnamed) } {
