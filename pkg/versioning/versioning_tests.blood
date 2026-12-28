@@ -1,0 +1,114 @@
+namespace plasma.versioning
+
+@derive(http.Api)
+@http.Api(prefix: "/api")
+pub service Items {
+    @http.get(path: "/items", public: true)
+    fn list() -> Vec<str>
+
+    @http.get(path: "/v2/items", public: true)
+    fn list_v2() -> str
+
+    @http.get(path: "/items/{id}", public: true)
+    fn get(id: u64) -> str
+}
+
+/// Answers which version it served, so a test sees what `Requested` held.
+priv layer ItemsLive: Items needs { Requested } {
+    fn list() -> Vec<str> { ["a", "b"] }
+    fn list_v2() -> str { "page of 2" }
+    fn get(id: u64) -> str { "item $id for v${Requested.get()}" }
+}
+
+priv fn options() -> VersioningOptions {
+    let all: http.ApiContract = Items.Http.contract()
+    VersioningOptions {
+        versions: [
+            Version {
+                name: "1", operations: Version.of("1", all).without(["list_v2"]).operations,
+                deprecated: true, deprecated_at: 1767225600, sunset: "Sat, 01 Aug 2026 00:00:00 GMT", link: "https://example.com/v1",
+            },
+            Version.of("2", all).without(["list"]),
+            Version.of("3", all).without(["list"]),
+        ],
+        default: "2",
+    }
+}
+
+test "the URL, a header or the query names the version, and the default covers none" {
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.get("/api/items/7").body_text()? == "item 7 for v2"
+        assert srv.call(http.TestReq.get("/api/items/7").header("api-version", "3")).body_text()? == "item 7 for v3"
+        assert srv.get("/api/items/7?api-version=1").body_text()? == "item 7 for v1"
+        // The v2 route names its version in the URL, and agrees with a header saying the same.
+        assert srv.get("/api/v2/items").body_text()? == "page of 2"
+        assert srv.call(http.TestReq.get("/api/v2/items").header("api-version", "2")).status == 200
+    }
+}
+
+test "a version the route doesn't have, or two different ones, is a 400 problem" {
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let unknown = srv.call(http.TestReq.get("/api/items/7").header("api-version", "9"))
+        assert unknown.status == 400 && unknown.header("Content-Type") == .Some("application/problem+json")
+        let body: std.json.Value = std.json.Value.parse(unknown.body_text()?)?
+        assert body.get("code")?.as_str() == .Some("UnsupportedApiVersion")
+        assert body.get("type")?.as_str() == .Some("https://docs.api-versioning.org/problems#unsupported")
+        assert unknown.header("api-supported-versions") == .Some("2, 3")
+        // Version 2 replaced the list, so the old route doesn't answer it.
+        assert srv.call(http.TestReq.get("/api/items").header("api-version", "2")).status == 400
+        // Neither does the default, version 2.
+        assert srv.get("/api/items").status == 400
+        assert srv.get("/api/items?api-version=1").status == 200
+        let mixed = srv.call(http.TestReq.get("/api/v2/items?api-version=3"))
+        assert mixed.status == 400 && std.json.Value.parse(mixed.body_text()?)?.get("code")?.as_str() == .Some("AmbiguousApiVersion")
+    }
+}
+
+test "answers list the route's versions, and a deprecated version says when it ends" {
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(Items.Http.contract(), options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let current = srv.get("/api/items/1")
+        assert current.header("api-supported-versions") == .Some("2, 3") && current.header("api-deprecated-versions") == .Some("1")
+        assert current.header("Deprecation").is_none() && current.header("Sunset").is_none()
+        let old = srv.get("/api/items/1?api-version=1")
+        assert old.header("Deprecation") == .Some("@1767225600")
+        assert old.header("Sunset") == .Some("Sat, 01 Aug 2026 00:00:00 GMT")
+        assert old.header("Link") == .Some("<https://example.com/v1>; rel=\"deprecation sunset\"")
+        // A route only one version has lists only it.
+        assert srv.get("/api/items?api-version=1").header("api-supported-versions").is_none()
+    }
+}
+
+test "options naming what doesn't exist refuse to start" {
+    let all: http.ApiContract = Items.Http.contract()
+    let unknown_op: Result<(), ConfigError> = try check(all, VersioningOptions { versions: [Version { name: "1", operations: ["lst"] }] })
+    assert unknown_op.err() == .Some(ConfigError { message: "version 1 names operation lst, which the contract doesn't have" })
+    let twice: Result<(), ConfigError> = try check(all, VersioningOptions { versions: [Version.of("1", all), Version.of("1", all)] })
+    assert twice.is_err()
+    let bad_default: Result<(), ConfigError> = try check(all, VersioningOptions { versions: [Version.of("1", all)], default: "2" })
+    assert bad_default.err() == .Some(ConfigError { message: "the default version 2 isn't one of the versions" })
+    provide { Requested.Slot, ItemsLive, Items.Http.App, http.Exchange.FromApp, ApiVersioning(all, VersioningOptions { versions: [] }) } {
+        let _started: Result<http.TestServer, http.RouteConflict> = try http.TestServer.new()
+        assert false
+    } catch {
+        ConfigError { message } => assert message == "versioning needs at least one version",
+    }
+}
+
+test "each version gets a document with only its routes and its rules" {
+    let all: http.ApiContract = Items.Http.contract()
+    let opts: VersioningOptions = options()
+    // A rule for an operation only version 2 has doesn't stop version 1's document.
+    let rules: plasma.authz.AuthorizationOptions = plasma.authz.AuthorizationOptions { rules: [plasma.authz.EndpointRule { operation: "list_v2", anonymous: true }] }
+    let v1: std.json.Value = std.json.Value.parse(document(all, opts.versions[0], [], plasma.openapi.Options { authorization: .Some(rules.clone()) })?)?
+    let v2: std.json.Value = std.json.Value.parse(document(all, opts.versions[1], [], plasma.openapi.Options { version: .V3_1, authorization: .Some(rules) })?)?
+    let v1_paths: std.json.Value = v1.get("paths")?
+    assert (try v1_paths.get("/api/items")).is_ok() && (try v1_paths.get("/api/v2/items")).is_err()
+    assert v1.get("info")?.get("version")?.as_str() == .Some("1")
+    assert (v1.get("info")?.get("description")?.as_str() ?? "").contains("deprecated")
+    let v2_paths: std.json.Value = v2.get("paths")?
+    assert (try v2_paths.get("/api/v2/items")).is_ok() && (try v2_paths.get("/api/items")).is_err()
+    assert v2.get("openapi")?.as_str() == .Some("3.1.0") && v2.get("info")?.get("version")?.as_str() == .Some("2")
+}

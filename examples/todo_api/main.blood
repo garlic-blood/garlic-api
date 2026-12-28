@@ -6,7 +6,8 @@
 ///     /tmp/todo-api serve 8080 --https-redirect   # behind a TLS proxy on this host
 ///     TOKEN=$(/tmp/todo-api token ada --scope todos:write)
 ///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/todos
-///     curl http://127.0.0.1:8080/openapi/v1.json
+///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v2/todos   # version 2
+///     curl http://127.0.0.1:8080/openapi/v1.json   # and /openapi/v2.json
 ///
 /// Its [[Settings]] come from `todo_api.toml` in the working directory when there is one, then
 /// `TODO_API_` environment variables, then flags, later ones winning: `TODO_API_PORT=9000`,
@@ -159,7 +160,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     if settings.trusted_proxies is .Some(list) { proxies.trusted_proxies = list.clone() }
     let port: u16 = settings.port
     let served: Result<(), str> = try {
-        let api: plasma.stack.ApiOptions = settings.api.apply(api_options(openapi(.V3_2)?, false), "api")?
+        let api: plasma.stack.ApiOptions = settings.api.apply(api_options(openapi("1", .V3_2)?, false), "api")?
+        // One document per API version: version 1 at the usual path, version 2 next to it.
+        api.documents = [("/openapi/v2.json", openapi("2", .V3_2)?)]
+        plasma.versioning.check(api.contract, versions())?
         let https_redirect: bool = api.https_redirect.enabled
         let registry: metrics.Registry = metrics.Registry.new()
         defer registry.close()
@@ -174,7 +178,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
             plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
         } {
-            std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
+            std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json and /openapi/v2.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
             if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
             plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, api) }?
         }
@@ -185,6 +189,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         plasma.harden.ConfigError { message } => .Err(message),
         plasma.cache.ConfigError { message } => .Err(message),
         plasma.openapi.DocumentError { message } => .Err(message),
+        plasma.versioning.ConfigError { message } => .Err(message),
         // Only `metrics.Error` is left: the registry refused the request histogram.
         e => .Err("metrics: ${std.text.show(e)}"),
     }
@@ -227,6 +232,7 @@ priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { T
             log.Stderr(log.Stderr.Config {}),
             plasma.observe.TaggedLog,
             plasma.authz.Caller.Slot,
+            plasma.versioning.Requested.Slot,
             TodoChecks,
             TodosApp,
             http.Exchange.FromApp,
@@ -234,6 +240,9 @@ priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { T
             plasma.cache.OutputCache(api.contract, output_cache()),
             // Inside `Authorize` too, so a stream needs a signed-in caller.
             plasma.sse.Streams(api.contract, plasma.sse.StreamOptions {}),
+            // Outside the app's own layers, so a version a route doesn't have is refused before
+            // the cache or a stream sees it.
+            plasma.versioning.ApiVersioning(api.contract, versions()),
             http.SseHub.None,
             http.Ticker.None,
         } {
@@ -242,5 +251,6 @@ priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { T
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
         plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        plasma.versioning.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }

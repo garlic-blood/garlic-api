@@ -61,6 +61,7 @@ POST    /api/todos         todos.write (scopes: todos:write)
 GET     /api/todos/events  authenticated
 DELETE  /api/todos/{id}    todos.write (scopes: todos:write)
 GET     /api/todos/{id}    authenticated
+GET     /api/v2/todos      authenticated
 ")?
 }
 
@@ -286,7 +287,7 @@ test "the OpenAPI document is public and shows what each route requires" {
         plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
         plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
         plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.openapi.Serve(openapi(.V3_2)?, plasma.openapi.ServeOptions {}),
+        plasma.openapi.Serve(openapi("1", .V3_2)?, plasma.openapi.ServeOptions {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let res = srv.get("/openapi/v1.json")
@@ -312,14 +313,14 @@ test "the OpenAPI document is public and shows what each route requires" {
 }
 
 test "an OpenAPI 3.1 document still lists the event stream, with its items as an extension" {
-    let doc: std.json.Value = std.json.Value.parse(openapi(.V3_1)?)?
+    let doc: std.json.Value = std.json.Value.parse(openapi("1", .V3_1)?)?
     assert doc.get("openapi")?.encode() == "\"3.1.0\""
     let content: std.json.Value = doc.get("paths")?.get("/api/todos/events")?.get("get")?.get("responses")?.get("200")?.get("content")?.get("text/event-stream")?
     assert (try content.get("itemSchema")).is_err()
     assert content.get("schema")?.get("type")?.encode() == "\"string\""
     assert content.get("x-itemSchema")?.get("properties")?.get("data")?.get("contentSchema")?.encode() == r##"{"$ref":"#/components/schemas/TodoEvent"}"##
     // Everything else matches the 3.2 document.
-    let other: std.json.Value = std.json.Value.parse(openapi(.V3_2)?)?
+    let other: std.json.Value = std.json.Value.parse(openapi("1", .V3_2)?)?
     assert doc.get("paths")?.get("/api/todos")?.encode() == other.get("paths")?.get("/api/todos")?.encode()
     assert doc.get("components")?.encode() == other.get("components")?.encode()
 }
@@ -545,7 +546,7 @@ test "the served stack: request logs and metrics, health probes, compression and
         plasma.authz.Authorize(contract, authorization()),
         plasma.cache.ResponseCache(contract, response_caching()),
         plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
-        plasma.openapi.Serve(openapi(.V3_2)?, plasma.openapi.ServeOptions {}),
+        plasma.openapi.Serve(openapi("1", .V3_2)?, plasma.openapi.ServeOptions {}),
         plasma.compress.ResponseCompression(compression()),
         plasma.harden.RequestTimeouts(contract, timeouts()),
         plasma.harden.RateLimit(contract, rate_limits()),

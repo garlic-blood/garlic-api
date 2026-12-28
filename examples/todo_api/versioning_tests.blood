@@ -1,0 +1,40 @@
+namespace todo_api
+
+test "version 2 answers the list as a page, and version 1 keeps the array" {
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
+        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        plasma.authz.Caller.Slot, plasma.versioning.Requested.Slot, TodosApp, http.Exchange.FromApp,
+        plasma.versioning.ApiVersioning(Todos.Http.contract(), versions()),
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ada: str = token("ada", [], ["todos:write"])?
+        assert srv.call(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"Both versions\"}")).status == 201
+        let page = srv.call(http.TestReq.get("/api/v2/todos").bearer(ada))
+        assert page.status == 200 && page.json<TodoPage>()?.total == 1
+        assert page.header("api-supported-versions") == .Some("2")
+        // No version named is version 1, and the array it always answered.
+        let old = srv.call(http.TestReq.get("/api/todos").bearer(ada))
+        assert old.status == 200 && old.json<Vec<Todo>>()?.len() == 1 && old.header("api-supported-versions") == .Some("1")
+        // Version 2 has no bare array, and shared routes answer for either version.
+        assert srv.call(http.TestReq.get("/api/todos").bearer(ada).header("api-version", "2")).status == 400
+        assert srv.call(http.TestReq.get("/api/todos/1?api-version=2").bearer(ada)).header("api-supported-versions") == .Some("1, 2")
+        // Authorization still comes first: no token is a 401 whatever the version.
+        assert srv.call(http.TestReq.get("/api/v2/todos").header("api-version", "9")).status == 401
+    }
+}
+
+test "each version's OpenAPI document lists only its own routes" {
+    let v1: std.json.Value = std.json.Value.parse(openapi("1", .V3_2)?)?
+    let v2: std.json.Value = std.json.Value.parse(openapi("2", .V3_1)?)?
+    assert (try v1.get("paths")?.get("/api/todos")?.get("get")).is_ok() && (try v1.get("paths")?.get("/api/v2/todos")).is_err()
+    // Creating is in both; only the list moved.
+    assert (try v2.get("paths")?.get("/api/todos")?.get("get")).is_err() && (try v2.get("paths")?.get("/api/todos")?.get("post")).is_ok()
+    assert (try v2.get("paths")?.get("/api/v2/todos")?.get("get")).is_ok()
+    assert v2.get("openapi")?.as_str() == .Some("3.1.0") && v2.get("info")?.get("version")?.as_str() == .Some("2")
+    // The same rules as the server: the v2 list needs a signed-in caller.
+    assert v2.get("paths")?.get("/api/v2/todos")?.get("get")?.get("security")?.encode() == r##"[{"Bearer":[]},{"ApiKey":[]}]"##
+}

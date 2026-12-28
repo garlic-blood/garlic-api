@@ -17,6 +17,7 @@ Plasma (a codename) brings the conventions of ASP.NET Core minimal APIs in .NET 
 | `plasma.cache` | `HybridCache` with a local and a distributed tier (in memory or Redis), `OutputCache`, `ResponseCache` headers and `ConditionalRequests` (`ETag`, `304`). |
 | `plasma.openapi` | OpenAPI 3.2 or 3.1 documents with JSON Schemas, event streams and security from the authorization rules, and the `Serve` layer. |
 | `plasma.config` | Typed settings from layered sources (files, environment variables, flags) through a swappable `ConfigProvider`, validated at startup, with secrets that never show. |
+| `plasma.versioning` | API versions composed from contracts, read from the URL, a header or the query, with deprecation headers and one OpenAPI document per version. |
 | `plasma.sse` | Typed Server-Sent Events results, an event log for `Last-Event-ID` resumption, and the `Streams` layer. |
 | `plasma.web` | HTML pages built with [blood-web](https://github.com/anomalyco/blood-web), their assets and WASM islands, and the same-origin check for form posts. |
 | `plasma.orm` | The [`orm`](https://github.com/dbettin/blood-orm) package in an app: migrations at startup, a database readiness check, and problem answers for database failures. It lives in blood-orm. |
@@ -36,6 +37,8 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | `Results<Ok<Todo>, NotFound>` | `-> Todo fails { plasma.results.NotFound }`; `BadRequest`, `Forbidden` and `Conflict` exist too, and any type implementing `http.Status` works |
 | `AddProblemDetails()` | errors are `application/problem+json` by default |
 | `IConfiguration`, `Configure<T>(section)` and `ValidateOnStart()` | a settings struct deriving `std.Json` and `std.JsonSchema`, read with `plasma.config.load_valid<T>(section)` through a `plasma.config.ConfigProvider` layer |
+| `AddApiVersioning()` and `NewVersionedApi()` (Asp.Versioning) | `plasma.versioning.Version.of(name, contract)` per version and the `plasma.versioning.ApiVersioning` layer |
+| `MapOpenApi()` per version | `plasma.versioning.document(contract, version, ...)` for each, served through `ApiOptions.documents` |
 | `AddValidation()` and DataAnnotations | `@derive(plasma.validation.Validate)` on the input type, and `@derive(http.Api, plasma.validation.Validated)` with `{T}.Validated` provided in front of the handlers |
 | async validators (`AsyncValidationAttribute`) | add to `plasma.validation.Errors` from the handler, which can use any service |
 | validation localization | provide your own `plasma.validation.Messages` layer |
@@ -571,6 +574,45 @@ A broken validation rule reads the same way, with the rule's message from `plasm
 
 `plasma.stack.ApiSettings` is what a deployment changes in `ApiOptions` without code: `hosts`, `https_redirect`, `timeout_ms`, `cors_origins`, `rate_limits` by policy name, `log_headers`, `compress_min_bytes` and `tick_ms`. Every field is optional, and `settings.apply(api_options, "api")?` changes only what is set, so the app's code still decides the rest. A rate limit naming a policy the app doesn't have stops startup. The settings are read once at startup; changing a file takes a restart.
 
+## API versions
+
+`plasma.versioning` follows Effect's `HttpApi`, which has no versioning module of its own: each version is an API value with its own groups and document, composed from shared parts. Here a version is a set of operations of the served contract. `Version.of` takes all of a contract's operations, and `with` and `without` compose from there, as `addHttpApi` merges groups. A route that changes in a new version is an operation of its own, usually under the version's path, and every other operation belongs to both versions:
+
+```rust
+// In the service: version 2 answers the list as a page.
+@http.get(path: "/v2/todos")
+fn list_v2() -> TodoPage fails { http.Answered }
+
+pub fn versions() -> plasma.versioning.VersioningOptions {
+    let all: http.ApiContract = Todos.Http.contract()
+    plasma.versioning.VersioningOptions {
+        versions: [
+            plasma.versioning.Version.of("1", all).without(["list_v2"]),
+            plasma.versioning.Version.of("2", all).without(["list"]),
+        ],
+        default: "1",
+    }
+}
+```
+
+`plasma.versioning.ApiVersioning(contract, versions())` then does what Asp.Versioning does for minimal APIs. Provide it outside the app's own layers, such as the output cache, and inside `Authorize`, with `plasma.versioning.Requested.Slot` before the handlers. It works like this:
+
+- **Reading.** It reads the version a request names from a URL segment (`/api/v2/...`, from the template `/api/v{version}`), an `api-version` header, or an `?api-version=` query. A request that names none gets `default`.
+- **Refusing.** A version the route's operation isn't in gets a `400` RFC 9457 problem with `code: "UnsupportedApiVersion"` and the versions the route has. When two readers disagree, the answer is `400` with `AmbiguousApiVersion`.
+- **Reporting.** Every answer from a versioned route lists the versions it is in as `api-supported-versions` and `api-deprecated-versions`.
+- **Deprecation.** A deprecated version's answers also carry `Deprecation` (RFC 9745, `@<seconds>`), `Sunset` (RFC 8594) and `Link` with `rel="deprecation sunset"`, from the version's `deprecated_at`, `sunset` and `link`.
+- **Handlers.** A handler that serves several versions differently reads `plasma.versioning.Requested.get()`.
+- **Startup.** It refuses to start with a version that names an operation the contract doesn't have, two versions with one name, or a default that isn't a version. Call `plasma.versioning.check` first to fail before any thread starts.
+
+Authorization runs first, so a request without a token gets `401` whatever version it names. Routes outside the contract, such as health probes and the documents, aren't versioned.
+
+`plasma.versioning.document(contract, version, schemas, options)` builds one version's OpenAPI document, as Effect gives each `HttpApi` its own. It lists only that version's operations and keeps only the authorization rules for them, so a rule for a v2-only operation doesn't fail the v1 document. Its `info.version` is the version's name, and a deprecated version says so in the description. `options.version` still picks OpenAPI 3.2 or 3.1. Serve the extra documents with `ApiOptions.documents`:
+
+```rust
+let api: plasma.stack.ApiOptions = api_options(openapi("1", .V3_2)?)
+api.documents = [("/openapi/v2.json", openapi("2", .V3_2)?)]
+```
+
 ## Putting it together
 
 `plasma.stack.serve_api_on(listener, api)` serves an API inside every default layer, in a fixed order. `ApiOptions` names the contract and the authorization rules, and every other field has a secure default: hosts limited to loopback, security headers, 30-second timeouts, compression, `ETag`s, health probes, and the request log. The app provides what is its own (its handlers, the layers that belong inside authorization such as `OutputCache`, and its `http.SseHub` and `http.Ticker`), then calls it:
@@ -770,4 +812,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-API versioning comes next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+Versioning reads a version from the URL, a header or the query, but not from the media type (`application/json; v=2`). In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

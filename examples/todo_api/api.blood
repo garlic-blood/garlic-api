@@ -17,6 +17,14 @@ pub struct Todo {
     pub owner: str,
 }
 
+/// Version 2's answer for the caller's to-dos: the list in `items`, so later fields such as a
+/// page cursor can join it without breaking clients.
+@derive(std.Json, Eq, Show)
+pub struct TodoPage {
+    pub items: Vec<Todo> = [],
+    pub total: u64 = 0,
+}
+
 /// A to-do to create.
 // The rules below check every request and appear in the OpenAPI document.
 @derive(std.Json, plasma.validation.Validate)
@@ -89,6 +97,10 @@ pub service Todos {
     @http.get(path: "/todos")
     fn list() -> Vec<Todo> fails { http.Answered }
 
+    /// The caller's to-dos as a [[TodoPage]]. Version 2 answers the list this way.
+    @http.get(path: "/v2/todos")
+    fn list_v2() -> TodoPage fails { http.Answered }
+
     /// The caller's to-dos as they change: a `created` event with each new to-do and a `removed`
     /// event with each deleted one's id. Send `Last-Event-ID` to resume after a disconnect.
     @http.get(path: "/todos/events", kind: .Sse)
@@ -120,12 +132,30 @@ pub service Todos {
     fn metrics() -> http.Response
 }
 
-/// The OpenAPI document at `version`: routes, schemas, and the security each route requires
-/// under [[authorization]].
-pub fn openapi(version: plasma.openapi.Version) -> str fails { plasma.openapi.DocumentError } {
-    plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
+/// The API's versions. Version 2 answers the list as a [[TodoPage]] at `/api/v2/todos`, and
+/// every other route is in both. A request names its version in the URL (`/api/v2/...`), an
+/// `api-version` header or an `?api-version=` query, or gets version 1.
+pub fn versions() -> plasma.versioning.VersioningOptions {
+    let all: http.ApiContract = Todos.Http.contract()
+    plasma.versioning.VersioningOptions {
+        versions: [
+            plasma.versioning.Version.of("1", all).without(["list_v2"]),
+            plasma.versioning.Version.of("2", all).without(["list"]),
+        ],
+        default: "1",
+    }
+}
+
+/// The OpenAPI document of API version `api` (`"1"` or `"2"`) in OpenAPI `version`: its routes,
+/// schemas, and the security each route requires under [[authorization]].
+pub fn openapi(api: str, version: plasma.openapi.Version) -> str fails { plasma.openapi.DocumentError } {
+    let v: plasma.versioning.Version = plasma.versioning.Version { name: api.clone() }
+    for known in versions().versions {
+        if known.name == api { v = known.clone() }
+    }
+    plasma.versioning.document(Todos.Http.contract(), v, [Todos.schemas()], plasma.openapi.Options {
         version: version,
-        info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
+        info: plasma.openapi.Info { title: "To-dos" },
         security: [("Bearer", plasma.openapi.SecurityScheme.Bearer {}), ("ApiKey", plasma.openapi.SecurityScheme.ApiKey {})],
         authorization: .Some(authorization()),
         types: [("NewTodo", NewTodo.json_schema())],
@@ -280,6 +310,12 @@ pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.ca
     fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered } { todo_events(plasma.auth.CurrentUser.get()?.id()) }
 
     fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(plasma.auth.CurrentUser.get()?.id()) }
+
+    fn list_v2() -> TodoPage fails { http.Answered } {
+        let items: Vec<Todo> = TodoStore.list(plasma.auth.CurrentUser.get()?.id())
+        let total: u64 = items.len()
+        TodoPage { items, total }
+    }
 
     fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered } {
         let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?

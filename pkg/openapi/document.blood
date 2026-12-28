@@ -425,3 +425,36 @@ pub layer Serve(document: str, options: ServeOptions): http.Exchange needs { htt
     }
     ..
 }
+
+/// [[Serve]] for several documents, each at its own path, such as one per API version:
+/// `[("/openapi/v1.json", v1), ("/openapi/v2.json", v2)]`. Their route ids count up from
+/// [[SERVE_ALL_FIRST_ROUTE]].
+pub layer ServeAll(documents: Vec<(str, str)>): http.Exchange needs { http.Exchange } {
+    let first_route_id: u32 = SERVE_ALL_FIRST_ROUTE
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..documents.len() { b.add(http.Method.Get, documents[i].0, first_route_id + i.to_u32())? }
+        http.Exchange.routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if served(meta.route_id, first_route_id, documents.len()) { http.ExchangeHeadVerdict.Proceed } else { http.Exchange.check_head(meta, req) }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if served(meta.route_id, first_route_id, documents.len()) {
+            let doc: str = documents[(meta.route_id - first_route_id).to_u64()].1.clone()
+            http.Outcome.Reply(http.Response.text(200, doc).with_header("Content-Type", "application/json"))
+        } else {
+            http.Exchange.handle(meta, mut req, body)
+        }
+    }
+    ..
+}
+
+/// The route id of [[ServeAll]]'s first document.
+pub const SERVE_ALL_FIRST_ROUTE: u32 = 0xFFFF_0100
+
+priv fn served(id: u32, first: u32, count: u64) -> bool {
+    id != http.NO_ROUTE && id >= first && (id - first).to_u64() < count
+}

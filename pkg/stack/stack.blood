@@ -55,6 +55,9 @@ pub struct ApiOptions {
     /// The OpenAPI document, served publicly at `openapi_options.path`. Empty means none.
     pub openapi: str = "",
     pub openapi_options: plasma.openapi.ServeOptions = plasma.openapi.ServeOptions {},
+    /// More documents, served publicly at their paths, such as one per API version from
+    /// `plasma.versioning.document`: `[("/openapi/v2.json", v2)]`.
+    pub documents: Vec<(str, str)> = [],
     /// What each request's log line records.
     pub request_log: plasma.observe.RequestLogOptions = plasma.observe.RequestLogOptions {},
     /// How the server runs, such as its tick interval.
@@ -71,7 +74,7 @@ pub struct ApiOptions {
 ///    requests with their caller.
 /// 3. `plasma.cache.ResponseCache`, then `plasma.cache.ConditionalRequests` outside it, so a `304`
 ///    keeps the `Cache-Control` it added.
-/// 4. `plasma.openapi.Serve`, outside authorization, so the document is public.
+/// 4. `plasma.openapi.Serve` and `ServeAll`, outside authorization, so the documents are public.
 /// 5. `plasma.compress.ResponseCompression`, outside the caches and the document, so they keep
 ///    plain bodies and send them compressed.
 /// 6. `plasma.harden.RequestTimeouts`, `plasma.harden.RateLimit` and `plasma.harden.CorsPolicies`.
@@ -97,6 +100,7 @@ pub fn serve_api_on(listener: std.os.Fd, api: ApiOptions) needs { http.Exchange,
             plasma.cache.ResponseCache(api.contract, api.response_cache),
             plasma.cache.ConditionalRequests(api.conditional),
             plasma.openapi.Serve(api.openapi, api.openapi_options),
+            plasma.openapi.ServeAll(api.documents),
             plasma.compress.ResponseCompression(api.compression),
             plasma.harden.RequestTimeouts(api.contract, api.timeouts),
             plasma.harden.RateLimit(api.contract, api.rate_limits),

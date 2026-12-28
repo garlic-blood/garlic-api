@@ -1,0 +1,314 @@
+/// API versions composed from contracts, after Effect's `HttpApi` composition, with
+/// `Asp.Versioning`'s version readers, problems and headers on top.
+///
+/// A version is a set of operations of the served contract, as each Effect `HttpApi` value is a
+/// set of groups. [[Version.of]] takes every operation of a contract, and [[Version.with]] and
+/// [[Version.without]] compose from there, as `addHttpApi` merges one API's groups into another.
+/// Routes that change between versions are operations of their own, usually under a path such as
+/// `/api/v2/todos`, and every other operation can belong to several versions:
+///
+///     let v1: Version = Version.of("1", Todos.Http.contract()).without(["list_v2"])
+///     let v2: Version = Version.of("2", Todos.Http.contract()).without(["list"])
+///
+/// [[ApiVersioning]] reads the version a request asks for, from the URL, a header or the query,
+/// answers `400` for one the route doesn't have, and reports the versions in the answer's
+/// headers. [[document]] builds one OpenAPI document per version.
+namespace plasma.versioning
+
+/// One version of an API: its name and the operations it serves.
+@derive(Eq, Show)
+pub struct Version {
+    /// The version, such as `"1"`, `"2.0"` or `"2026-01-01"`.
+    pub name: str,
+    /// The operations of the served contract this version has.
+    pub operations: Vec<str> = [],
+    /// Still served, but going away: answers carry `Deprecation`, and the version is listed in
+    /// `api-deprecated-versions` rather than `api-supported-versions`.
+    pub deprecated: bool = false,
+    /// When it was deprecated, in Unix seconds, for RFC 9745's `Deprecation: @<seconds>`. `0`
+    /// sends `Deprecation: @0`'s plain form, `true`.
+    pub deprecated_at: i64 = 0,
+    /// RFC 8594's `Sunset`: the HTTP date after which it stops answering, such as
+    /// `"Sat, 01 Aug 2026 00:00:00 GMT"`, or `""`.
+    pub sunset: str = "",
+    /// A page about the deprecation and sunset, sent as `Link` with `rel="deprecation"` and,
+    /// with a sunset, `rel="sunset"`.
+    pub link: str = "",
+}
+
+/// Every operation of `contract`, as version `name`.
+pub fn Version.of(name: str, contract: http.ApiContract) -> Version {
+    Version { name: name.clone() }.with(contract)
+}
+
+/// `v` with every operation of `contract` too, as Effect's `addHttpApi`.
+pub fn Version.with(move v: Version, contract: http.ApiContract) -> Version {
+    for e in contract.endpoints {
+        if !v.operations.contains(e.operation) { v.operations.push(e.operation.clone()) }
+    }
+    v
+}
+
+/// `v` without `operations`, such as a route a later version replaces.
+pub fn Version.without(move v: Version, operations: Vec<str>) -> Version {
+    let kept: Vec<str> = []
+    for o in v.operations {
+        if !operations.contains(o) { kept.push(o.clone()) }
+    }
+    v.operations = kept
+    v
+}
+
+/// Whether `v` serves `operation`.
+pub fn Version.has(v: Version, operation: str) -> bool { v.operations.contains(operation) }
+
+/// Where a request names its version.
+@derive(Eq, Show)
+pub enum Reader {
+    /// A path segment, such as `/api/v2/todos` with `template: "/api/v{version}"`. The segment
+    /// must start with a digit, so `/api/values` names no version.
+    UrlSegment { template: str = "/api/v{version}" },
+    /// A request header, `api-version: 2` by default.
+    Header { name: str = "api-version" },
+    /// A query parameter, `?api-version=2` by default.
+    Query { name: str = "api-version" },
+}
+
+/// How [[ApiVersioning]] reads and checks versions.
+pub struct VersioningOptions {
+    /// Every version, oldest first. Headers list them in this order.
+    pub versions: Vec<Version> = [],
+    /// The version of a request that names none (`AssumeDefaultVersionWhenUnspecified`), or `""`
+    /// for the first version.
+    pub default: str = "",
+    /// Where requests name a version. When several do and they disagree, the answer is `400`.
+    pub readers: Vec<Reader> = [.UrlSegment {}, .Header {}, .Query {}],
+}
+
+/// Why options can't be used, as `Asp.Versioning` refuses to start.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// The checks of [[ApiVersioning]] without serving, for failing at startup: two versions with
+/// one name, a default that isn't a version, or an operation the contract doesn't have.
+pub fn check(contract: http.ApiContract, options: VersioningOptions) fails { ConfigError } {
+    if options.versions.is_empty() { fail ConfigError { message: "versioning needs at least one version" } }
+    let names: Vec<str> = []
+    for v in options.versions {
+        if v.name.is_empty() { fail ConfigError { message: "a version has no name" } }
+        if names.contains(v.name) { fail ConfigError { message: "version ${v.name} is listed twice" } }
+        names.push(v.name.clone())
+        for op in v.operations {
+            if contract.find(op).is_none() { fail ConfigError { message: "version ${v.name} names operation $op, which the contract doesn't have" } }
+        }
+    }
+    if !options.default.is_empty() && !names.contains(options.default) {
+        fail ConfigError { message: "the default version ${options.default} isn't one of the versions" }
+    }
+    for r in options.readers {
+        if r is .UrlSegment { template } && !template.contains("{version}") {
+            fail ConfigError { message: "the URL segment template $template has no {version}" }
+        }
+    }
+}
+
+/// The version the current request asked for, for a handler that serves several versions
+/// differently. [[ApiVersioning]] sets it before the handler runs. Provide [[Requested.Slot]]
+/// before the handlers, as `plasma.authz.Caller.Slot`.
+pub service Requested {
+    /// The version, or `""` outside a versioned route.
+    fn get() -> str
+    fn set(version: str)
+}
+
+/// Holds one thread's current request version.
+pub layer Requested.Slot: Requested {
+    let current: std.sync.Mutex<str> = std.sync.Mutex.new("")
+
+    fn get() -> str { std.sync.Mutex.with<str, str>(current, |mut c: str| -> str { c.clone() }) }
+
+    fn set(version: str) { std.sync.Mutex.with<str, ()>(current, |mut c: str| { c = version.clone() }) }
+}
+
+/// A fixed version, for tests of a handler.
+pub layer Requested.Fixed(version: str): Requested {
+    fn get() -> str { version.clone() }
+    fn set(_version: str) {}
+}
+
+/// `Asp.Versioning` for the operations of `contract`: reads the version each request asks for
+/// with `options.readers`, or takes `options.default`, then
+///
+/// - answers `400` with an RFC 9457 problem when the readers disagree, or when the route's
+///   operation isn't in the version asked for (`UnsupportedApiVersion`), with the versions the
+///   route has;
+/// - sets [[Requested]] and calls the exchange below;
+/// - adds `api-supported-versions` and `api-deprecated-versions` with the route's versions to
+///   every answer, and for a deprecated version `Deprecation`, `Sunset` and `Link`.
+///
+/// Requests to routes outside `contract`, such as health probes or the OpenAPI documents, pass
+/// through untouched. Provide it outside the app's handlers and inside
+/// `plasma.authz.Authorize`, with [[Requested.Slot]] before the handlers. Refuses to start with
+/// options [[check]] refuses.
+pub layer ApiVersioning(contract: http.ApiContract, options: VersioningOptions): http.Exchange needs { http.Exchange, Requested } fails { ConfigError } {
+    let _checked: () = check(contract, options)?
+    let operations: Map<u32, str> = route_operations(contract)
+    let fallback: str = default_of(options)
+    let chosen: std.sync.Mutex<Map<(u64, u64), str>> = std.sync.Mutex.new(Map.new())
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(op) = operations.lookup(meta.route_id) else { return http.Exchange.handle(meta, mut req, body) }
+        let asked: Vec<str> = []
+        for r in options.readers {
+            if read(r, req) is .Some(v) && !asked.contains(v) { asked.push(v) }
+        }
+        if asked.len() > 1 {
+            return http.Outcome.Reply(problem(.Ambiguous, "The request names API versions ${std.text.join(asked, ", ")}; name one."))
+        }
+        let version: str = if asked.is_empty() { fallback.clone() } else { asked[0].clone() }
+        let known: bool = for v in options.versions {
+            if v.name == version && v.has(op) { break true }
+        } else { false }
+        if !known {
+            let detail: str = "The resource doesn't support API version ${std.json.encode(version)}. It supports ${std.text.join(versions_of(options.versions, op, false), ", ")}."
+            return http.Outcome.Reply(problem(.Unsupported, detail))
+        }
+        let key: (u64, u64) = (meta.conn_id.raw(), meta.request_id)
+        std.sync.Mutex.with<Map<(u64, u64), str>, ()>(chosen, |mut m: Map<(u64, u64), str>| { m.insert(key, version.clone()) })
+        Requested.set(version)
+        let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
+        Requested.set("")
+        out
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if operations.lookup(meta.route_id) is .Some(op) {
+            let key: (u64, u64) = (meta.conn_id.raw(), meta.request_id)
+            let version: str = std.sync.Mutex.with<Map<(u64, u64), str>, str>(chosen, |mut m: Map<(u64, u64), str>| -> str { m.remove(key) ?? "" })
+            let added: Result<http.ResponseHead, http.InvalidHeader> = try version_headers(head.clone(), options.versions, op, version)
+            if added is .Ok(h) { head = h }
+        }
+        http.Exchange.on_send(meta, mut head)
+    }
+    ..
+}
+
+/// The version of a request that names none.
+priv fn default_of(options: VersioningOptions) -> str {
+    if !options.default.is_empty() { return options.default.clone() }
+    if options.versions.is_empty() { "" } else { options.versions[0].name.clone() }
+}
+
+/// The route id of each operation of `contract` in the exchange below.
+priv fn route_operations(contract: http.ApiContract) -> Map<u32, str> needs { http.Exchange } {
+    let out: Map<u32, str> = Map.new()
+    let compiled: Result<http.Router, http.RouteConflict> = try http.compile_exchange()
+    let .Ok(router) = compiled else { return out }
+    for e in contract.endpoints {
+        let hit: http.Hit = http.Hit { index: 0, params: [], query: "" }
+        if router.resolve(e.method, e.path, "", mut hit) is .Some { index } && router.route_pattern(index.to_u32()) == .Some(e.path[..]) {
+            out.insert(index.to_u32(), e.operation.clone())
+        }
+    }
+    out
+}
+
+/// The version `r` finds in `req`, if any.
+priv fn read(r: Reader, req: http.Request) -> Option<str> {
+    match r {
+        .Header { name } => {
+            let .Some(v) = req.header(name) else { return .None }
+            let t: str = v.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .Query { name } => {
+            let query: str = std.bytes.to_str(req.query()) ?? ""
+            let found: Option<str> = try std.url.query_param(query, name)
+            let .Some(v) = found else { return .None }
+            let t: str = v.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        },
+        .UrlSegment { template } => {
+            let .Some(at) = (try template.find("{version}")).ok() else { return .None }
+            let before: str = template[0..at].clone()
+            let path: str = std.bytes.to_str(req.path()) ?? ""
+            if !path.starts_with(before) { return .None }
+            let rest: str = path[before.len()..].clone()
+            let end: u64 = (try rest.find("/")).ok() ?? rest.len()
+            let segment: str = rest[0..end].clone()
+            if segment.is_empty() || !std.text.is_ascii_digit(std.bytes.of_str(segment)[0]) { return .None }
+            .Some(segment)
+        },
+    }
+}
+
+/// The names of the versions that have `op`, deprecated ones or the others.
+priv fn versions_of(versions: Vec<Version>, op: str, deprecated: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in versions {
+        if v.has(op) && v.deprecated == deprecated { out.push(v.name.clone()) }
+    }
+    out
+}
+
+priv fn version_headers(move head: http.ResponseHead, versions: Vec<Version>, op: str, chosen: str) -> http.ResponseHead fails { http.InvalidHeader } {
+    let supported: Vec<str> = versions_of(versions, op, false)
+    let deprecated: Vec<str> = versions_of(versions, op, true)
+    if !supported.is_empty() { head = head.with_header("api-supported-versions", std.text.join(supported, ", "))? }
+    if !deprecated.is_empty() { head = head.with_header("api-deprecated-versions", std.text.join(deprecated, ", "))? }
+    for v in versions {
+        if v.name != chosen || !v.deprecated { continue }
+        head = head.with_header("Deprecation", if v.deprecated_at > 0 { "@${v.deprecated_at}" } else { "true" })?
+        if !v.sunset.is_empty() { head = head.with_header("Sunset", v.sunset)? }
+        if !v.link.is_empty() {
+            let rel: str = if v.sunset.is_empty() { "deprecation" } else { "deprecation sunset" }
+            head = head.with_header("Link", "<${v.link}>; rel=\"$rel\"")?
+        }
+    }
+    head
+}
+
+/// Why a request's version was refused.
+@derive(Copy, Eq)
+priv enum Refusal { Unsupported, Ambiguous }
+
+/// A `400` problem in `Asp.Versioning`'s shape.
+priv fn problem(why: Refusal, detail: str) -> http.Response {
+    let (kind, title, code): (str, str, str) = match why {
+        .Unsupported => ("unsupported", "Unsupported API version", "UnsupportedApiVersion"),
+        .Ambiguous => ("ambiguous", "Ambiguous API version", "AmbiguousApiVersion"),
+    }
+    let body: str = "{\"type\":${std.json.encode("https://docs.api-versioning.org/problems#$kind")},\"title\":${std.json.encode(title)},\"status\":400,\"detail\":${std.json.encode(detail)},\"code\":${std.json.encode(code)}}"
+    http.Response.text(400, body).with_header("Content-Type", "application/problem+json")
+}
+
+/// The OpenAPI document of `version` alone, as Effect's `OpenApi.fromApi` gives each `HttpApi`
+/// its own: only the version's operations, and only the authorization rules for them, so a rule
+/// for another version's operation doesn't fail the document. `options.info.version` becomes the
+/// version's name, and a deprecated version says so, with its sunset, in the description. Serve
+/// each at its own path, such as `/openapi/v2.json`, with `plasma.openapi.Serve` or
+/// `plasma.stack.ApiOptions.documents`.
+pub fn document(contract: http.ApiContract, version: Version, schemas: Vec<str>, options: plasma.openapi.Options) -> str fails { plasma.openapi.DocumentError } {
+    let only: http.ApiContract = contract.clone()
+    only.endpoints = []
+    for e in contract.endpoints {
+        if version.has(e.operation) { only.endpoints.push(e.clone()) }
+    }
+    let o: plasma.openapi.Options = options.clone()
+    o.info.version = version.name.clone()
+    if version.deprecated {
+        let note: str = if version.sunset.is_empty() { "This version is deprecated." } else { "This version is deprecated and stops answering after ${version.sunset}." }
+        o.info.description = if o.info.description.is_empty() { note } else { "${o.info.description}\n\n$note" }
+    }
+    if options.authorization is .Some(a) {
+        let kept: plasma.authz.AuthorizationOptions = a.clone()
+        kept.rules = []
+        for r in a.rules {
+            if r.operation.is_empty() || version.has(r.operation) { kept.rules.push(r.clone()) }
+        }
+        o.authorization = .Some(kept)
+    }
+    plasma.openapi.document(only, schemas, o)?
+}
