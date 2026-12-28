@@ -7,6 +7,9 @@
 ///     TOKEN=$(/tmp/todo-api token ada --scope todos:write)
 ///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/todos
 ///     curl http://127.0.0.1:8080/openapi/v1.json
+///
+/// Set `TODO_API_KEY` to at least 32 random bytes to accept it in `X-API-Key` as well, for
+/// automation that writes to-dos as `automation`. It can't reach the admin endpoints.
 namespace todo_api
 
 /// The `iss` and `aud` of this API's tokens.
@@ -104,6 +107,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+    let api_key: str = std.sys.Env.var("TODO_API_KEY") ?? ""
+    if !api_key.is_empty() && api_key.len() < 32 {
+        std.sys.Stdio.eprintln("todo_api: TODO_API_KEY must be at least 32 bytes")
+        return 2
+    }
     let verifying: Result<jwt.VerifyingKey, jwt.Error> = try jwt.VerifyingKey.hs256(std.bytes.of_str(secret))
     let .Ok(key) = verifying else {
         std.sys.Stdio.eprintln("todo_api: TODO_API_JWT_SECRET must be at least 32 bytes")
@@ -119,7 +127,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
         // reuses the same cached answers and records into the same histogram. Each thread
         // builds its own request pipeline around them.
         provide {
-            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.auth.Authenticator.AlsoApiKeys(api_keys(api_key)),
             plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(forwarding()), plasma.harden.RateLimitStore.Memory(api.rate_limits),
             plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
             plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),

@@ -15,7 +15,9 @@ pub struct Info {
 }
 
 /// How callers authenticate, published under `components.securitySchemes`. Every protected
-/// operation lists each scheme as an alternative.
+/// operation lists each scheme as an alternative, or only the ones its policies accept
+/// (`plasma.authz.Policy.accept_schemes`), which must then be named as the `Authenticator`
+/// names them, such as `"Bearer"` and `"ApiKey"`.
 @derive(Eq, Show)
 pub enum SecurityScheme {
     /// `Authorization: Bearer`, as `plasma.auth.Authenticator.JwtBearer` reads it.
@@ -78,7 +80,18 @@ pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options)
     if options.authorization is .Some(a) {
         let compiled: Result<plasma.authz.Plan, plasma.authz.ConfigError> = try plasma.authz.Plan.compile(contract, a)
         match compiled {
-            .Ok(p) => plan = .Some(p),
+            .Ok(p) => {
+                if !options.security.is_empty() {
+                    for name in p.scheme_names() {
+                        let named: bool = false
+                        for sec in options.security {
+                            if sec.0 == name { named = true }
+                        }
+                        if !named { fail DocumentError { message: "an authorization policy accepts scheme '$name', which Options.security doesn't name" } }
+                    }
+                }
+                plan = .Some(p)
+            },
             .Err(e) => fail DocumentError { message: e.message.clone() },
         }
     }
@@ -199,6 +212,11 @@ priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Val
         .Some(p) => p.requirement(ep.method, ep.path),
         .None => .Anonymous,
     }
+    // A policy that accepts some schemes lists only those, by their names in `security`.
+    let accepted: Vec<str> = match plan {
+        .Some(p) => p.schemes(ep.method, ep.path),
+        .None => [],
+    }
     let scopes: Vec<str> = []
     let forbids: bool = false
     if need is .Policies(policies) {
@@ -230,9 +248,12 @@ priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Val
             listed.push(q(s))
         }
         out.push(",\"security\":[")
-        for i in 0..options.security.len() {
-            if i > 0 { out.push(",") }
-            out.push("{${q(options.security[i].0)}:[$listed]}")
+        let first: bool = true
+        for sec in options.security {
+            if !accepted.is_empty() && !accepted.contains(sec.0) { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("{${q(sec.0)}:[$listed]}")
         }
         out.push("]")
     }

@@ -160,3 +160,17 @@ test "Serve answers the document and passes other requests on" {
         assert srv.call(http.TestReq.post("/openapi/v1.json")).status == 405
     }
 }
+
+test "an operation whose policy accepts some schemes lists only those" {
+    let limited: plasma.authz.AuthorizationOptions = rules()
+    limited.policies[0] = limited.policies[0].clone().accept_schemes(["ApiKey"])
+    let d: std.json.Value = doc_of(Options { security: [("Bearer", SecurityScheme.Bearer {}), ("ApiKey", SecurityScheme.ApiKey {})], authorization: .Some(limited) })?
+    assert op(d, "/notes", "post")?.get("security")?.encode() == r##"[{"ApiKey":["notes:write","notes:read"]}]"##
+    // The rest still take either.
+    assert op(d, "/notes", "get")?.get("security")?.encode() == r##"[{"Bearer":[]},{"ApiKey":[]}]"##
+    // A scheme the document doesn't name is an error, so the document can't drift from the rules.
+    let typo: plasma.authz.AuthorizationOptions = rules()
+    typo.policies[0] = typo.policies[0].clone().accept_schemes(["Apikey"])
+    let made: Result<str, DocumentError> = try document(NoteApi.Http.contract(), [], Options { security: [("Bearer", SecurityScheme.Bearer {}), ("ApiKey", SecurityScheme.ApiKey {})], authorization: .Some(typo) })
+    assert made.err() == .Some(DocumentError { message: "an authorization policy accepts scheme 'Apikey', which Options.security doesn't name" })
+}

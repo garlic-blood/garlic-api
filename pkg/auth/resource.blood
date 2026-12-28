@@ -10,8 +10,12 @@ namespace plasma.auth
 pub struct ProtectedResource {
     /// The canonical URL, such as `https://api.example.com/mcp`.
     pub resource: str
-    /// The authorization servers that issue tokens for it, by issuer URL.
-    pub authorization_servers: Vec<str>
+    /// The authorization servers that issue tokens for it, by issuer URL. Leave it empty to
+    /// publish the issuers of the bearer schemes it accepts.
+    pub authorization_servers: Vec<str> = []
+    /// The [[Authenticator]] schemes it accepts, by name, or every scheme when empty. A caller
+    /// from another scheme counts as unauthenticated.
+    pub schemes: Vec<str> = []
     /// Scopes clients may request, published in the metadata.
     pub scopes_supported: Vec<str> = []
     /// Scopes every token must carry. A token without one is refused with `403`
@@ -44,37 +48,59 @@ priv struct ResourceMetadata {
     bearer_methods_supported: Vec<str> = ["header"]
 }
 
+/// The authorization servers the metadata lists: [[ProtectedResource.authorization_servers]], or
+/// when that is empty, the issuers of the bearer schemes `pr` accepts.
+pub fn authorization_servers(pr: ProtectedResource) -> Vec<str> needs { Authenticator } {
+    if !pr.authorization_servers.is_empty() { return pr.authorization_servers.clone() }
+    let out: Vec<str> = []
+    for s in Authenticator.schemes() {
+        if !pr.schemes.is_empty() && !pr.schemes.contains(s.name) { continue }
+        if s.kind is .Bearer { issuer } && !issuer.is_empty() && !out.contains(issuer) { out.push(issuer.clone()) }
+    }
+    out
+}
+
 /// The metadata document as JSON text.
-pub fn resource_metadata(pr: ProtectedResource) -> str {
+pub fn resource_metadata(pr: ProtectedResource) -> str needs { Authenticator } {
     std.json.encode(ResourceMetadata {
         resource: pr.resource.clone(),
-        authorization_servers: pr.authorization_servers.clone(),
+        authorization_servers: authorization_servers(pr),
         scopes_supported: pr.scopes_supported.clone(),
         resource_name: pr.resource_name.clone(),
     })
 }
 
 /// The metadata document as a `200` response any origin may read.
-pub fn metadata_response(pr: ProtectedResource) -> http.Response {
+pub fn metadata_response(pr: ProtectedResource) -> http.Response needs { Authenticator } {
     http.Response.text(200, resource_metadata(pr)).with_header("Content-Type", "application/json").with_header("Access-Control-Allow-Origin", "*")
 }
 
-/// Authenticates `req` with [[Authenticator]] and checks `pr.required_scopes`. Returns the
-/// caller, or the `401` or `403` response whose `WWW-Authenticate` challenge points the client
-/// at the metadata. Why a token failed is never sent.
+/// Authenticates `req` with [[Authenticator]], limited to `pr.schemes`, and checks
+/// `pr.required_scopes`. Returns the caller, or the `401` or `403` response whose
+/// `WWW-Authenticate` challenge points the client at the metadata. A `401` also challenges for
+/// each accepted scheme that doesn't take bearer tokens, such as an API key. Why a credential
+/// failed is never sent.
 pub fn authenticate_resource(req: http.Request, pr: ProtectedResource) -> Result<plasma.core.Principal, http.Response> needs { Authenticator } {
-    let caller: plasma.core.Principal = match Authenticator.authenticate(req) {
+    let caller: plasma.core.Principal = match accepted_result(Authenticator.authenticate(req), pr.schemes) {
         .Success(p) => p,
         .NoResult => {
             let description: str = if req.header("Authorization").is_none() { "Missing Authorization header" } else { "Invalid Authorization header format, expected 'Bearer TOKEN'" }
-            return .Err(bearer_challenge(401, "invalid_token", description, pr))
+            return .Err(with_other_challenges(bearer_challenge(401, "invalid_token", description, pr), pr, ""))
         },
-        .Failure(_) => return .Err(bearer_challenge(401, "invalid_token", "The access token is invalid", pr)),
+        .Failure { scheme, .. } => return .Err(with_other_challenges(bearer_challenge(401, "invalid_token", "The access token is invalid", pr), pr, scheme)),
     }
     for s in pr.required_scopes {
         if !caller.has_scope(s) { return .Err(bearer_challenge(403, "insufficient_scope", "Insufficient scope", pr)) }
     }
     .Ok(caller)
+}
+
+/// `res` with the challenges of `pr`'s accepted schemes that don't take bearer tokens.
+priv fn with_other_challenges(move res: http.Response, pr: ProtectedResource, failed: str) -> http.Response needs { Authenticator } {
+    for c in challenges(pr.schemes, failed) {
+        if !c.starts_with("Bearer") { res = res.with_added_header("WWW-Authenticate", c) }
+    }
+    res
 }
 
 /// A `status` response with an RFC 6750 `Bearer` challenge carrying `error`, `description`,

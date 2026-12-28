@@ -39,6 +39,9 @@ Services are wired with Blood layers and `provide`; there is no dependency injec
 | validation localization | provide your own `plasma.validation.Messages` layer |
 | `AddJwtBearer(...)` with a signing key | `plasma.auth.Authenticator.JwtBearer(key, plasma.auth.JwtBearerOptions { issuer, audience })` |
 | `AddJwtBearer(...)` with an `Authority` | `plasma.auth.Authenticator.JwtBearerKeys(options)` with `plasma.jwks.Discover(issuer, plasma.jwks.Options {})` and `plasma.jwks.KeyFetch.Https` |
+| `AddAuthentication().AddJwtBearer("Entra", ...).AddApiKey(...)` | the first scheme's layer, then `plasma.auth.Authenticator.AlsoJwtBearer`, `AlsoJwtBearerKeys` or `AlsoApiKeys` for each other scheme, each named by its options' `scheme` |
+| policy schemes (`ForwardDefaultSelector`) choosing by issuer | built in: an `Also` bearer scheme takes only tokens whose `iss` is its issuer |
+| `policy.AuthenticationSchemes.Add("Bearer")` | `plasma.authz.Policy.named("admin").accept_schemes(["Bearer"])` |
 | `AddAuthorization(o => o.AddPolicy(...))` | `plasma.authz.Policy.named("admin").require_role(["admin"])` |
 | `[Authorize(Policy = "admin")]` | `@plasma.authz.require(policy: Admin)`, where `Admin` implements `plasma.authz.PolicyType` |
 | `.RequireAuthorization("admin")` from configuration | `plasma.authz.require_operation("operation", "admin")` |
@@ -223,7 +226,7 @@ A caller refused only for missing scopes, with a bearer token, gets `WWW-Authent
 
 ```rust
 test "the authorization plan" {
-    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin)
+    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/stats admin (roles: admin; schemes: Bearer)
 GET     /api/health      anonymous
 GET     /api/todos       authenticated
 POST    /api/todos       todos.write (scopes: todos:write)
@@ -242,6 +245,26 @@ Three authentication schemes ship:
 Both JWT schemes require `exp`, the configured `iss` and `aud`, and a non-empty `sub`, and allow 60 seconds of clock skew. A token without `sub` is refused, since the caller's identity rests on it. Set `token_type: .Some("at+jwt")` to also require that header (RFC 9068, compared without case or an `application/` prefix), so an ID token, which can share the issuer, audience and keys, is refused. Turn it on only when your issuer types its access tokens that way: Entra ID and Google don't, which is why it's off by default. The to-do example turns it on. Roles come from the `roles` claim, scopes from `scope` (space-separated) or `scp`, and other claims are kept on the principal, except `iss` and `sub`, which are `Principal.issuer` and `subject`, and `aud`, `exp`, `nbf` and `iat`, which were already checked: strings as their text, and numbers, booleans and objects as their JSON text, so `email_verified: true` becomes `("email_verified", "true")`. A refused token gets `WWW-Authenticate: Bearer error="invalid_token"`, and the reason it failed stays on the server.
 
 A subject is only unique within its scheme and issuer. `Principal.issuer` holds the token's `iss`, and `Principal.id()` combines scheme, issuer and subject, such as `["Bearer","https://login.example.com","ada"]`. Key anything a caller owns on `id()`, not `subject`: an API key named `ada` and a token whose `sub` is `ada` are different callers.
+
+### Several schemes on one API
+
+Each scheme has a name: `JwtBearerOptions.scheme` defaults to `"Bearer"` and `ApiKeyOptions.scheme` to `"ApiKey"`. To accept more than one, provide the first scheme's layer, then an `Also` layer for each other scheme: `AlsoJwtBearer`, `AlsoJwtBearerKeys` or `AlsoApiKeys`. The to-do example takes a person's token and an automation key:
+
+```rust
+provide {
+    plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
+    plasma.auth.Authenticator.AlsoApiKeys(api_keys(api_key)),
+    // ...
+} { ... }
+```
+
+An `Also` layer is tried before the schemes provided before it, and passes on every request it doesn't recognize. An API key scheme recognizes its header. A bearer scheme recognizes a bearer token, and an `Also` bearer scheme only one whose unverified `iss` is its issuer, so two identity providers can share an API, each with its own `plasma.jose.JwtKeys` provided before its layer. The first scheme that recognizes a credential decides. A credential it recognizes and then refuses answers `401` there and isn't tried by the others, so a wrong API key next to a valid token is refused. A bearer token from an issuer no scheme takes is refused too, rather than treated as anonymous.
+
+`Policy.accept_schemes(["Bearer"])` limits a policy's endpoints to some schemes, as `AuthenticationSchemes` on a .NET policy does. Rules attach it to an endpoint or a route group like any policy. The to-do example's `Admin` policy accepts only `Bearer`, so an API key can't administer the API whatever roles it carries. On those endpoints, a caller or failure from another scheme counts as no credentials. `Authorize` refuses to start when a policy names a scheme the `Authenticator` doesn't have, or when two policies on one endpoint accept no scheme in common, and the plan report shows each policy's schemes.
+
+A `401` carries one `WWW-Authenticate` challenge for each scheme the endpoint accepts, in the order they're tried, such as `ApiKey header="X-API-Key"` and then `Bearer`. Bearer schemes share one challenge, which becomes `Bearer error="invalid_token"` when one of them refused the token. The OpenAPI document lists only an operation's accepted schemes under `security`, by their scheme names, so name the entries of `Options.security` as the `Authenticator` names them. For MCP, set `ProtectedResource.schemes`. A `401` then adds the other accepted schemes' challenges after the RFC 9728 `Bearer` one. When `authorization_servers` is empty, the metadata lists the issuers of the accepted bearer schemes.
+
+Each request is still authenticated once, and `Principal.id()` still names the scheme and issuer, so callers from different schemes never share what they own. With one scheme, nothing changes: a request costs what it did. With a second scheme, an API key request costs about 0.4 µs more than a public one in the test server, and a `401` about 0.5 µs more than with one scheme.
 
 ### Keys from an identity provider
 
@@ -541,7 +564,7 @@ pub service Todos { ... }
 
 let document = plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
     info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
-    security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
+    security: [("Bearer", plasma.openapi.SecurityScheme.Bearer {}), ("ApiKey", plasma.openapi.SecurityScheme.ApiKey {})],
     authorization: .Some(authorization()),
 })?
 ```
@@ -681,4 +704,4 @@ Blood's services are the same idea as Effect's layers, so three Effect patterns 
 
 ## Not yet ported
 
-Multiple authentication schemes on one API, API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.
+API versioning and configuration binding come next. In caching, Effect's request batching (`RequestResolver`) and range requests aren't ported.

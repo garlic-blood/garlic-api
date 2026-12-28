@@ -53,12 +53,22 @@ impl plasma.authz.PolicyType for TodosWrite {
     fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
 }
 
-/// Administration needs the `admin` role.
+/// Administration needs the `admin` role, from a person's bearer token: an API key is for
+/// automation, so it can't administer the API whatever roles it carries.
 @derive(Copy)
 pub struct Admin {}
 
 impl plasma.authz.PolicyType for Admin {
-    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("admin").require_role(["admin"]) }
+    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("admin").require_role(["admin"]).accept_schemes(["Bearer"]) }
+}
+
+/// The API key for automation, such as a script that files to-dos, in `X-API-Key`. Its caller
+/// is `automation`, which may write to-dos. No key means no API key is accepted.
+pub fn api_keys(key: str) -> plasma.auth.ApiKeyOptions {
+    if key.is_empty() { return plasma.auth.ApiKeyOptions {} }
+    plasma.auth.ApiKeyOptions {
+        keys: [plasma.auth.ApiKey { key: key.clone(), principal: plasma.core.Principal { subject: "automation", scheme: "", scopes: ["todos:write"] } }],
+    }
 }
 
 /// The API. `public: true` is `.AllowAnonymous()`; every other endpoint needs a signed-in
@@ -116,7 +126,7 @@ pub fn openapi(version: plasma.openapi.Version) -> str fails { plasma.openapi.Do
     plasma.openapi.document(Todos.Http.contract(), [Todos.schemas()], plasma.openapi.Options {
         version: version,
         info: plasma.openapi.Info { title: "To-dos", version: "1.0.0" },
-        security: [("bearer", plasma.openapi.SecurityScheme.Bearer {})],
+        security: [("Bearer", plasma.openapi.SecurityScheme.Bearer {}), ("ApiKey", plasma.openapi.SecurityScheme.ApiKey {})],
         authorization: .Some(authorization()),
         types: [("NewTodo", NewTodo.json_schema())],
     })?

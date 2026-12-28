@@ -53,8 +53,8 @@ test "public endpoints answer anonymous callers, everything else needs a token" 
 
 // Review a change to this text like a change to the policies: it is what Authorize enforces.
 test "the authorization plan" {
-    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/metrics admin (roles: admin)
-GET     /api/admin/stats   admin (roles: admin)
+    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/metrics admin (roles: admin; schemes: Bearer)
+GET     /api/admin/stats   admin (roles: admin; schemes: Bearer)
 GET     /api/health        anonymous
 GET     /api/todos         authenticated
 POST    /api/todos         todos.write (scopes: todos:write)
@@ -208,33 +208,34 @@ test "tokens without a subject are refused rather than sharing one owner" {
     }
 }
 
-test "an API key and a token with the same subject don't share to-dos" {
+test "tokens and API keys reach one API, don't share to-dos, and only tokens administer it" {
     let jwt_key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let api_keys: plasma.auth.ApiKeyOptions = plasma.auth.ApiKeyOptions {
-        keys: [plasma.auth.ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "", scopes: ["todos:write"] } }],
+    let keys: plasma.auth.ApiKeyOptions = plasma.auth.ApiKeyOptions {
+        keys: [plasma.auth.ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "", roles: ["admin"], scopes: ["todos:write"] } }],
     }
-    // One store, reached by a token-authenticated app and a key-authenticated one.
-    provide { std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}) } {
-        provide {
-            plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()),
-            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-            plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        } {
-            let srv: http.TestServer = http.TestServer.new()?
-            let ada: str = token("ada", [], ["todos:write"])?
-            assert srv.call(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"Token's\"}")).status == 201
-        }
-        provide {
-            plasma.auth.Authenticator.ApiKeys(api_keys),
-            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-            plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        } {
-            let srv: http.TestServer = http.TestServer.new()?
-            let mine = srv.call(http.TestReq.get("/api/todos").header("X-API-Key", "k-ada-0123456789"))
-            assert mine.status == 200 && mine.body_text()? == "[]"
-            assert srv.call(http.TestReq.get("/api/todos/1").header("X-API-Key", "k-ada-0123456789")).status == 404
-            assert srv.call(http.TestReq.post("/api/todos").header("X-API-Key", "k-ada-0123456789").body_json("{\"title\":\"Key's\"}")).json<Todo>()?.owner == r#"["ApiKey","","ada"]"#
-        }
+    provide {
+        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
+        plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()), plasma.auth.Authenticator.AlsoApiKeys(keys),
+        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ada: str = token("ada", ["admin"], ["todos:write"])?
+        assert srv.call(http.TestReq.post("/api/todos").bearer(ada).body_json("{\"title\":\"Token's\"}")).status == 201
+        // The key's caller is also called ada, but it's another caller: it sees none of them.
+        let mine = srv.call(http.TestReq.get("/api/todos").header("X-API-Key", "k-ada-0123456789"))
+        assert mine.status == 200 && mine.body_text()? == "[]"
+        assert srv.call(http.TestReq.get("/api/todos/1").header("X-API-Key", "k-ada-0123456789")).status == 404
+        assert srv.call(http.TestReq.post("/api/todos").header("X-API-Key", "k-ada-0123456789").body_json("{\"title\":\"Key's\"}")).json<Todo>()?.owner == r#"["ApiKey","","ada"]"#
+        assert srv.call(http.TestReq.get("/api/todos").bearer(ada)).json<Vec<Todo>>()?.len() == 1
+
+        // A 401 offers both, and a refused key isn't tried as a token.
+        assert srv.get("/api/todos").headers_all("WWW-Authenticate") == ["ApiKey header=\"X-API-Key\"", "Bearer"]
+        assert srv.call(http.TestReq.get("/api/todos").header("X-API-Key", "wrong").bearer(ada)).status == 401
+        // The key carries the admin role, but administration takes only tokens.
+        let by_key = srv.call(http.TestReq.get("/api/admin/stats").header("X-API-Key", "k-ada-0123456789"))
+        assert by_key.status == 401 && by_key.headers_all("WWW-Authenticate") == ["Bearer"]
+        assert srv.call(http.TestReq.get("/api/admin/stats").bearer(ada)).status == 200
     }
 }
 
@@ -297,7 +298,9 @@ test "the OpenAPI document is public and shows what each route requires" {
         }
         // The same rules Authorize enforces: writing needs the scope, and the 404 from the
         // `fails` row is listed.
-        assert paths.get("/api/todos")?.get("post")?.get("security")?.encode() == r##"[{"bearer":["todos:write"]}]"##
+        assert paths.get("/api/todos")?.get("post")?.get("security")?.encode() == r##"[{"Bearer":["todos:write"]},{"ApiKey":["todos:write"]}]"##
+        // Administration takes only a person's token.
+        assert paths.get("/api/admin/stats")?.get("get")?.get("security")?.encode() == r##"[{"Bearer":[]}]"##
         assert (try paths.get("/api/todos/{id}")?.get("get")?.get("responses")?.get("404")).is_ok()
         // The event stream describes its items with OpenAPI 3.2's itemSchema.
         assert doc.get("openapi")?.encode() == "\"3.2.0\""

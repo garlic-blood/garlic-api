@@ -25,6 +25,9 @@ pub struct Policy {
     /// For each claim, the caller needs one of its values (`RequireClaim`). An empty value list
     /// only requires the claim to be present.
     pub claims: Vec<(str, Vec<str>)> = [],
+    /// The `plasma.auth.Authenticator` schemes the caller may come from, by name
+    /// (`AuthenticationSchemes`). Empty accepts every scheme.
+    pub schemes: Vec<str> = [],
 }
 
 /// A policy that only requires an authenticated caller (`RequireAuthenticatedUser`).
@@ -48,6 +51,15 @@ pub fn Policy.require_claim(move p: Policy, name: str, values: [str]) -> Policy 
     let vs: Vec<str> = []
     for v in values { vs.push(v.clone()) }
     p.claims.push((name.clone(), vs))
+    p
+}
+
+/// `p` accepting callers only from `schemes` (`AddAuthenticationSchemes`). [[Authorize]]
+/// refuses to start when one isn't a scheme of `plasma.auth.Authenticator`.
+pub fn Policy.accept_schemes(move p: Policy, schemes: [str]) -> Policy {
+    for s in schemes {
+        if !p.schemes.contains(s) { p.schemes.push(s.clone()) }
+    }
     p
 }
 
@@ -148,11 +160,13 @@ pub enum Requirement {
     Policies(Vec<Policy>),
 }
 
-/// One endpoint and what it requires.
+/// One endpoint, what it requires, and the schemes it accepts callers from (every scheme when
+/// empty).
 priv struct PlannedEndpoint {
     method: http.Method,
     path: str,
     need: Requirement,
+    schemes: Vec<str>,
 }
 
 /// Every endpoint's requirement, worked out once at startup.
@@ -184,9 +198,60 @@ pub fn Plan.compile(contract: http.ApiContract, options: AuthorizationOptions) -
     if options.fallback is .Policy(name) { let _ = find_policy(options, name)? }
     let endpoints: Vec<PlannedEndpoint> = []
     for ep in contract.endpoints {
-        endpoints.push(PlannedEndpoint { method: ep.method, path: ep.path.clone(), need: requirement_of(ep, options)? })
+        let need: Requirement = requirement_of(ep, options)?
+        let schemes: Vec<str> = accepted_schemes(ep, need)?
+        endpoints.push(PlannedEndpoint { method: ep.method, path: ep.path.clone(), need, schemes })
     }
     Plan { endpoints }
+}
+
+/// The schemes every policy of `need` accepts. Fails when two policies on `ep` accept no scheme
+/// in common, since no caller could reach it.
+priv fn accepted_schemes(ep: http.EndpointContract, need: Requirement) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let limited: bool = false
+    if need is .Policies(policies) {
+        for p in policies {
+            if p.schemes.is_empty() { continue }
+            if !limited {
+                limited = true
+                for s in p.schemes { out.push(s.clone()) }
+            } else {
+                let kept: Vec<str> = []
+                for s in out {
+                    if p.schemes.contains(s) { kept.push(s.clone()) }
+                }
+                out = kept
+            }
+            if out.is_empty() { fail ConfigError { message: "the policies on ${ep.method.name()} ${ep.path} accept no authentication scheme in common" } }
+        }
+    }
+    out
+}
+
+/// The authentication schemes the endpoint `method path` accepts callers from, or every scheme
+/// when the list is empty, as [[Plan.requirement]] finds the endpoint.
+pub fn Plan.schemes(plan: Plan, method: http.Method, path: str) -> Vec<str> {
+    for e in plan.endpoints {
+        if e.method == method && e.path == path { return e.schemes.clone() }
+    }
+    if method is .Head {
+        for e in plan.endpoints {
+            if e.method is .Get && e.path == path { return e.schemes.clone() }
+        }
+    }
+    []
+}
+
+/// Every scheme name a policy in `plan` accepts, once each.
+pub fn Plan.scheme_names(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in plan.endpoints {
+        for s in e.schemes {
+            if !out.contains(s) { out.push(s.clone()) }
+        }
+    }
+    out
 }
 
 /// What the endpoint `method path` requires, for tools that describe the plan, such as an
@@ -253,6 +318,7 @@ priv fn describe(need: Requirement) -> str {
                 let details: Vec<str> = []
                 if !p.roles.is_empty() { details.push("roles: ${std.text.join(p.roles, " | ")}") }
                 if !p.scopes.is_empty() { details.push("scopes: ${std.text.join(p.scopes, " ")}") }
+                if !p.schemes.is_empty() { details.push("schemes: ${std.text.join(p.schemes, " | ")}") }
                 for c in p.claims {
                     if c.1.is_empty() { details.push("claim ${c.0}") } else { details.push("claim ${c.0}: ${std.text.join(c.1, " | ")}") }
                 }
@@ -303,6 +369,7 @@ priv fn requirement_of(ep: http.EndpointContract, options: AuthorizationOptions)
 /// finding a request's requirement takes one lookup instead of comparing paths.
 pub struct RouteIndex {
     priv needs: Vec<Requirement>,
+    priv schemes: Vec<Vec<str>>,
     priv by_route: Map<u32, u64>,
 }
 
@@ -311,6 +378,7 @@ pub struct RouteIndex {
 /// API than the one being served.
 pub fn Plan.index(plan: Plan, router: http.Router) -> RouteIndex fails { ConfigError } {
     let needs: Vec<Requirement> = []
+    let schemes: Vec<Vec<str>> = []
     let by_route: Map<u32, u64> = Map.new()
     for e in plan.endpoints {
         let hit: http.Hit = http.Hit { index: 0, params: [], query: "" }
@@ -322,8 +390,9 @@ pub fn Plan.index(plan: Plan, router: http.Router) -> RouteIndex fails { ConfigE
         let .Some(id) = found else { fail ConfigError { message: "${e.method.name()} ${e.path} is in the contract, but no route serves it" } }
         by_route.insert(id, needs.len())
         needs.push(e.need.clone())
+        schemes.push(e.schemes.clone())
     }
-    RouteIndex { needs, by_route }
+    RouteIndex { needs, schemes, by_route }
 }
 
 /// What the route `route_id` requires. A `HEAD` request carries its `GET` route's id. A route
@@ -332,6 +401,14 @@ pub fn RouteIndex.requirement(index: RouteIndex, route_id: u32) -> Requirement {
     match index.by_route.lookup(route_id) {
         .Some(i) => index.needs[i].clone(),
         .None => .Authenticated,
+    }
+}
+
+/// The schemes the route `route_id` accepts callers from, or every scheme when empty.
+pub fn RouteIndex.schemes(index: RouteIndex, route_id: u32) -> Vec<str> {
+    match index.by_route.lookup(route_id) {
+        .Some(i) => index.schemes[i].clone(),
+        .None => [],
     }
 }
 
@@ -352,7 +429,7 @@ pub fn decide(need: Requirement, auth: plasma.auth.AuthResult) -> Decision {
     let user: plasma.core.Principal = match auth {
         .Success(p) => p,
         .NoResult => return .Challenge { failed: false },
-        .Failure(_) => return .Challenge { failed: true },
+        .Failure { .. } => return .Challenge { failed: true },
     }
     if need is .Policies(policies) {
         let refused: bool = false
@@ -448,6 +525,7 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
     let plan: Plan = Plan.compile(contract, options)?
     let router: http.Router = served_routes()?
     let routes: RouteIndex = Plan.index(plan, router)?
+    let _known: () = check_schemes(plan)?
     let pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>> = std.sync.Mutex.new(Map.new())
     let parked: std.cell.Cell<Parked> = std.cell.Cell.new(Parked {})
 
@@ -457,13 +535,17 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
         if meta.match_status == 200 {
             let need: Requirement = routes.requirement(meta.route_id)
             if !(need is .Anonymous) {
-                let auth: plasma.auth.AuthResult = plasma.auth.Authenticator.authenticate(req)
+                let accepted: Vec<str> = routes.schemes(meta.route_id)
+                let auth: plasma.auth.AuthResult = plasma.auth.accepted_result(plasma.auth.Authenticator.authenticate(req), accepted)
                 match decide(need, auth) {
                     .Allow => if auth is .Success(p) { caller = .Some(p) },
-                    .Challenge { failed } => return reply(pending, flight, move plasma.results.unauthorized(plasma.auth.Authenticator.challenge(failed))),
+                    .Challenge { .. } => {
+                        let failed: str = if auth is .Failure { scheme, .. } { scheme.clone() } else { "" }
+                        return reply(pending, flight, move plasma.auth.unauthorized(accepted, failed))
+                    },
                     .Forbid { insufficient_scope } => {
-                        let bearer: bool = auth is .Success(p) && p.scheme == "Bearer"
-                        return reply(pending, flight, move forbidden(need, insufficient_scope && bearer))
+                        let bearer: bool = insufficient_scope && auth is .Success(p) && plasma.auth.is_bearer(p.scheme)
+                        return reply(pending, flight, move forbidden(need, bearer))
                     },
                 }
             }
@@ -488,7 +570,7 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
             let caller: Option<plasma.core.Principal> = match taken {
                 .Some(c) => c,
                 // Dropped past MAX_PENDING: the head was allowed, so only the caller is missing.
-                .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None },
+                .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.accepted_result(plasma.auth.Authenticator.authenticate(req), routes.schemes(meta.route_id)) is .Success(p) { .Some(p) } else { .None },
             }
             Caller.set(caller)
         }
@@ -498,6 +580,19 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
         out
     }
     ..
+}
+
+/// Fails when a policy in `plan` accepts a scheme `plasma.auth.Authenticator` doesn't have, or
+/// two of its schemes share a name.
+priv fn check_schemes(plan: Plan) needs { plasma.auth.Authenticator } fails { ConfigError } {
+    let names: Vec<str> = []
+    for s in plasma.auth.Authenticator.schemes() {
+        if names.contains(s.name) { fail ConfigError { message: "two authentication schemes are named '${s.name}'" } }
+        names.push(s.name.clone())
+    }
+    for s in plan.scheme_names() {
+        if !names.contains(s) { fail ConfigError { message: "an authorization policy accepts scheme '$s', which the Authenticator doesn't have" } }
+    }
 }
 
 /// The routes of the `http.Exchange` below, compiled the way the server compiles them.

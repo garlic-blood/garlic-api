@@ -64,7 +64,7 @@ priv layer CountingAuth: plasma.auth.Authenticator, AuthCount needs { plasma.aut
         let _ = n.fetch_add(1, .SeqCst)
         plasma.auth.Authenticator.authenticate(req)
     }
-    fn challenge(failed: bool) -> str { plasma.auth.Authenticator.challenge(failed) }
+    fn schemes() -> Vec<plasma.auth.Scheme> { plasma.auth.Authenticator.schemes() }
     fn calls() -> u64 { n.load(.SeqCst) }
 }
 
@@ -193,9 +193,9 @@ test "decide: anonymous allows, missing or bad credentials challenge, policies f
     let scoped: Policy = Policy.named("s").require_scope(["a", "b"])
     let acme: Policy = Policy.named("t").require_claim("tenant", ["acme", "beta"])
     let has_email: Policy = Policy.named("m").require_claim("email", [])
-    assert decide(.Anonymous, .Failure("bad")) == .Allow
+    assert decide(.Anonymous, .Failure { scheme: "Bearer", reason: "bad" }) == .Allow
     assert decide(.Authenticated, .NoResult) == .Challenge { failed: false }
-    assert decide(.Authenticated, .Failure("bad")) == .Challenge { failed: true }
+    assert decide(.Authenticated, .Failure { scheme: "Bearer", reason: "bad" }) == .Challenge { failed: true }
     assert decide(.Authenticated, .Success(ada.clone())) == .Allow
     assert decide(.Policies([editor.clone(), scoped.clone(), acme.clone()]), .Success(ada.clone())) == .Allow
     assert decide(.Policies([editor.clone(), has_email]), .Success(ada.clone())) == .Forbid { insufficient_scope: false }
@@ -316,4 +316,73 @@ test "a bearer token missing only scopes gets an insufficient_scope challenge na
         assert role.status == 403 && !role.has_header("WWW-Authenticate")
         assert srv.call(http.TestReq.post("/v1/notes").bearer(signed(sign, now, ",\"roles\":\"staff\",\"scope\":\"notes:read notes:write\"")?)).body_text()? == "written"
     }
+}
+
+/// Administration only by a person's bearer token, and notes only by API key.
+priv fn scheme_options() -> AuthorizationOptions {
+    AuthorizationOptions {
+        policies: [
+            Policy.named("admin").require_role(["admin"]).accept_schemes(["Bearer"]),
+            Policy.named("machines").accept_schemes(["ApiKey"]),
+        ],
+        rules: [require_group("/v1/admin/", "admin"), require_operation("write_note", "machines")],
+    }
+}
+
+test "policies limit the schemes an endpoint accepts, and a 401 challenges for each of them" {
+    let secret: str = "unit-test-secret-of-at-least-32-bytes"
+    let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
+    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let rules: AuthorizationOptions = scheme_options()
+    provide {
+        std.sys.Clock.Fixed,
+        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        plasma.auth.Authenticator.AlsoApiKeys(keys), CountingAuth,
+        Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
+    } {
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let sign: jwt.SigningKey = jwt.SigningKey.hs256(std.bytes.of_str(secret))?
+        let admin_token: str = signed(sign, now, ",\"roles\":\"admin\"")?
+        let srv: http.TestServer = http.TestServer.new()?
+        // The fallback takes either scheme, and hands each caller to the handler.
+        assert srv.call(http.TestReq.get("/v1/me").header("X-API-Key", "k-admin-9876543210")).body_text()? == "ApiKey:ops:admin::"
+        assert srv.call(http.TestReq.get("/v1/me").bearer(admin_token)).body_text()? == "Bearer:ada:admin::"
+        assert AuthCount.calls() == 2
+        let anonymous = srv.get("/v1/me")
+        assert anonymous.status == 401 && anonymous.headers_all("WWW-Authenticate") == ["ApiKey header=\"X-API-Key\"", "Bearer"]
+        let bad_token = srv.call(http.TestReq.get("/v1/me").bearer("not.a.token"))
+        assert bad_token.headers_all("WWW-Authenticate") == ["ApiKey header=\"X-API-Key\"", "Bearer error=\"invalid_token\""]
+
+        // An admin API key isn't a person: administration answers 401 and asks for a token.
+        let by_key = srv.call(http.TestReq.get("/v1/admin/users").header("X-API-Key", "k-admin-9876543210"))
+        assert by_key.status == 401 && by_key.headers_all("WWW-Authenticate") == ["Bearer"]
+        assert srv.call(http.TestReq.get("/v1/admin/users").bearer(admin_token)).body_text()? == "users"
+        // A bad key on a token-only endpoint isn't this endpoint's failure.
+        let bad_key = srv.call(http.TestReq.get("/v1/admin/users").header("X-API-Key", "wrong"))
+        assert bad_key.status == 401 && bad_key.headers_all("WWW-Authenticate") == ["Bearer"]
+
+        // Notes take only API keys.
+        let by_token = srv.call(http.TestReq.post("/v1/notes").bearer(admin_token))
+        assert by_token.status == 401 && by_token.headers_all("WWW-Authenticate") == ["ApiKey header=\"X-API-Key\""]
+        assert srv.call(http.TestReq.post("/v1/notes").header("X-API-Key", "k-reporting-0123456789")).body_text()? == "written"
+        assert Caller.find().is_none()
+    }
+}
+
+test "the plan shows each policy's schemes, and Authorize refuses schemes it doesn't have" {
+    let c: http.ApiContract = AzTest.Http.contract()
+    let report: str = Plan.compile(c, scheme_options())?.report()
+    assert report.contains("POST    /v1/notes          machines (schemes: ApiKey)\n")
+    assert report.contains("GET     /v1/admin/users    admin (roles: admin; schemes: Bearer)\n")
+    // Two policies on one endpoint with no scheme in common leave no caller who could pass.
+    let disjoint: AuthorizationOptions = scheme_options()
+    disjoint.rules.push(require_operation("write_note", "admin"))
+    let compiled: Result<Plan, ConfigError> = try Plan.compile(c, disjoint)
+    assert compiled.err() == .Some(ConfigError { message: "the policies on POST /v1/notes accept no authentication scheme in common" })
+    // A scheme the Authenticator doesn't have, such as a typo, stops Authorize from starting.
+    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let started: Result<str, ConfigError> = try {
+        provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(c, scheme_options()) } { "started" }
+    }
+    assert started == .Err(ConfigError { message: "an authorization policy accepts scheme 'Bearer', which the Authenticator doesn't have" })
 }

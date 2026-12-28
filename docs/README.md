@@ -8,7 +8,7 @@ Routing, parameter binding, typed results and route groups come from Blood's `@d
 
 - **`plasma.stack`**: `serve_api_on` serves an API inside every default layer, in a fixed order with secure defaults.
 - **`plasma.validation`**: `@derive(plasma.validation.Validate)` rules on fields, which also become JSON Schema, and `Validated`, which checks every body before its handler runs.
-- **`plasma.auth`**: `Authenticator` (JWT bearer, API keys), `CurrentUser`, and OAuth protected resource metadata (RFC 9728).
+- **`plasma.auth`**: `Authenticator` (JWT bearer, API keys, and several named schemes on one API), `CurrentUser`, and OAuth protected resource metadata (RFC 9728).
 - **`plasma.authz`**: policies, endpoint rules from `@plasma.authz.require`, and the `Authorize` layer.
 - **`plasma.jose`** and **`plasma.jwks`**: RSA, ECDSA and EdDSA tokens, JWK Sets, and keys fetched from an identity provider.
 - **`plasma.harden`**: security headers, CORS, allowed hosts, forwarded headers, HTTPS redirection, rate limits and request timeouts.
