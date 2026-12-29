@@ -21,7 +21,7 @@ garlic-api brings the conventions of ASP.NET Core minimal APIs in .NET 11 to [Bl
 - **Rules you write once.** Validation attributes on fields check every request body and become the JSON Schema in your OpenAPI document. Authorization policies are types, so a misspelled policy doesn't compile.
 - **Layers, not a container.** Each part is its own package, wired with Blood layers and `provide`. Tests replace any of them, and `http.TestServer` runs the whole pipeline without a socket.
 - **Fast.** On two threads it answers about 2.5 to 3 times as many authenticated requests as ASP.NET Core's JIT build, starts in about 10 ms and stays under 10 MB ([benchmarks](docs/benchmarks.md)).
-- **One server for an API and MCP.** [garlic-mcp](https://github.com/garlic-blood/garlic-mcp)'s HTTP transport uses the same authentication and hosting, so one set of layers protects a REST API and an MCP endpoint.
+- **One server for an API and MCP.** `garlic.host` serves a REST API and an MCP endpoint on one port behind one set of layers. The MCP side was [garlic-mcp](https://github.com/garlic-blood/garlic-mcp), now archived. Its successor, [bloody-mcp](https://github.com/dbettin/bloody-mcp), runs on Blood's `http` and doesn't share garlic-api's layers yet.
 
 ## Get started
 
@@ -183,7 +183,7 @@ test "anyone says hello, writing needs a token, and bodies are validated" {
 ```
 
 
-The [`examples/`](examples/) folder has more: [`todo_api`](examples/todo_api) is a complete to-do API with every package below, its OpenAPI document, rate limits, caching, metrics for admins and tests on real sockets. [`web_app`](examples/web_app) serves HTML pages with [blood-web](https://github.com/anomalyco/blood-web), and [`bench_server`](examples/bench_server) is the server behind the benchmarks. garlic-mcp's [`shared_server`](https://github.com/garlic-blood/garlic-mcp/tree/main/examples/shared_server) serves this API and an MCP endpoint on one port.
+The [`examples/`](examples/) folder has more: [`todo_api`](examples/todo_api) is a complete to-do API with every package below, its OpenAPI document, rate limits, caching, metrics for admins and tests on real sockets. [`web_app`](examples/web_app) serves HTML pages with [blood-web](https://github.com/anomalyco/blood-web), and [`bench_server`](examples/bench_server) is the server behind the benchmarks. The archived garlic-mcp's [`shared_server`](https://github.com/garlic-blood/garlic-mcp/tree/main/examples/shared_server) serves this API and an MCP endpoint on one port.
 
 ## Packages
 
@@ -239,7 +239,8 @@ Garlic is a set of libraries for [Blood](https://github.com/anomalyco/blood). Ea
 |---|---|---|
 | **[garlic-api](https://github.com/garlic-blood/garlic-api)** | Validation, authentication, authorization, hardening, caching, OpenAPI, health checks and hosting for `@derive(http.Api)` services | `garlic.stack`, `garlic.auth`, `garlic.validation`, `garlic.web` and more |
 | [garlic-orm](https://github.com/garlic-blood/garlic-orm) | Typed models, a query builder, relations, migrations generated from the models, checked SQL, and a PostgreSQL driver | `garlic.orm`, `garlic.orm.web`, `garlic.pg`, `garlic.pg.sql` |
-| [garlic-mcp](https://github.com/garlic-blood/garlic-mcp) | Servers, clients, the Streamable HTTP transport with OAuth, extensions and draft-spec previews | `garlic.mcp`, `garlic.mcp.http`, `garlic.mcp.ext`, `garlic.mcp.preview` |
+
+For MCP servers and clients, use [bloody-mcp](https://github.com/dbettin/bloody-mcp) (`bloody_mcp`). It replaces garlic-mcp, which is archived.
 
 ## Issues and license
 

@@ -777,7 +777,7 @@ provide {
 }
 ```
 
-[`examples/shared_server`](../examples/shared_server) runs this: an MCP tool counts the to-dos the REST API creates, and one OpenAPI document at `/openapi/v1.json` describes both. The MCP routes are public in the merged contract, so `Authorize` lets them through. To protect the endpoint too, set `garlic.mcp.http.Options.auth` to a `garlic.auth.ProtectedResource`: the endpoint then authenticates with the same `Authenticator` layer the API uses, answers with the bearer challenges the MCP authorization spec requires, and gives tools the caller through `ctx.user()`. See [HTTP and authorization](http.md#authorization).
+garlic-mcp's [`examples/shared_server`](https://github.com/garlic-blood/garlic-mcp/tree/main/examples/shared_server) runs this: an MCP tool counts the to-dos the REST API creates, and one OpenAPI document at `/openapi/v1.json` describes both. The MCP routes are public in the merged contract, so `Authorize` lets them through. To protect the endpoint too, set `garlic.mcp.http.Options.auth` to a `garlic.auth.ProtectedResource`: the endpoint then authenticates with the same `Authenticator` layer the API uses, answers with the bearer challenges the MCP authorization spec requires, and gives tools the caller through `ctx.user()`. See [HTTP and authorization](http.md#authorization).
 
 ## Every core
 
