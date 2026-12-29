@@ -1,7 +1,6 @@
 Package {
     name: "todo_api"
     version: "0.1.0"
-    entry: "todo_api.main"
     deps: [
         Dep { name: "garlic.core" }
         Dep { name: "garlic.results", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

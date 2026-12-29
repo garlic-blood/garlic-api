@@ -44,7 +44,7 @@ jobs:
         run: blood check
 
       - name: Lint
-        run: blood lint garlic.auth garlic.authz garlic.cache garlic.compress garlic.config garlic.core garlic.forms garlic.harden garlic.health garlic.host garlic.jose garlic.jwks garlic.observe garlic.openapi garlic.results garlic.sse garlic.stack garlic.validation garlic.versioning garlic.web bench_server todo_api web_app web_counter
+        run: blood lint garlic.auth garlic.authz garlic.cache garlic.compress garlic.config garlic.core garlic.forms garlic.harden garlic.health garlic.host garlic.jose garlic.jwks garlic.observe garlic.openapi garlic.results garlic.sse garlic.stack garlic.validation garlic.versioning garlic.web bench_server todo_api todo_api.server web_app web_counter
 
       - name: Test
         run: blood test

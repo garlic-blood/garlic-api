@@ -41,7 +41,7 @@ grep -q '"bench/garlic"' "$stage/workspace.blood" || { echo "todos.sh: can't add
 api="$stage/examples/todo_api/api.blood"
 sed -i -E 's/permits: (100|20),/permits: 1_000_000_000,/; s/^(pub const MAX_TODOS(_PER_CALLER)?: u64 = )[0-9_]+$/\11_000_000_000/' "$api"
 [[ $(grep -c 'permits: 1_000_000_000,' "$api") == 2 && $(grep -cE '^pub const MAX_TODOS(_PER_CALLER)?: u64 = 1_000_000_000$' "$api") == 2 ]] || { echo "todos.sh: can't raise examples/todo_api's rate limits and store caps" >&2; exit 1; }
-(cd "$stage" && blood build todo_api.main -o "$out/todo-api" >/dev/null)
+(cd "$stage" && blood build todo_api.server.main -o "$out/todo-api" >/dev/null)
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 dotnet publish bench/aspnet -c Release --artifacts-path "$out/dotnet-jit" -o "$out/aspnet-jit" >/dev/null
 dotnet publish bench/aspnet -c Release -p:PublishAot=true --artifacts-path "$out/dotnet-aot" -o "$out/aspnet-aot" >/dev/null

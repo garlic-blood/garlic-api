@@ -39,7 +39,7 @@ copy uncached
 patch "$work/uncached/examples/todo_api/main.blood" 's/\n\s*garlic\.cache\.OutputCache\(contract, output_cache\(\)\),//'
 patch "$work/uncached/examples/todo_api/api.blood" 's/garlic\.cache\.HybridCacheOptions \{\} \}/garlic.cache.HybridCacheOptions { max_value_bytes: 0 } }/'
 for v in cached uncached; do
-  (cd "$work/$v" && blood --db "$work/$v.db" build todo_api.main -o "$work/$v.bin" >/dev/null)
+  (cd "$work/$v" && blood --db "$work/$v.db" build todo_api.server.main -o "$work/$v.bin" >/dev/null)
 done
 
 # load PORT TOKEN PATH [EXTRA_HEADER] -> "requests/s p50_ms p99_ms statuses"

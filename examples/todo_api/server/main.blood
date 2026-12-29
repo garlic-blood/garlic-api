@@ -1,0 +1,111 @@
+/// Serves the to-do API, or mints a development token for it (like `dotnet user-jwts create`).
+///
+///     export TODO_API_JWT_SECRET=$(openssl rand -hex 32)
+///     blood build todo_api.server.main -o /tmp/todo-api
+///     /tmp/todo-api serve 8080
+///     /tmp/todo-api serve 8080 --https-redirect   # behind a TLS proxy on this host
+///     TOKEN=$(/tmp/todo-api token ada --scope todos:write)
+///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/todos
+///     curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/v2/todos   # version 2
+///     curl http://127.0.0.1:8080/openapi/v1.json   # and /openapi/v2.json
+///
+/// Its [[Settings]] come from `todo_api.toml` in the working directory when there is one, then
+/// `TODO_API_` environment variables, then flags, later ones winning: `TODO_API_PORT=9000`,
+/// `TODO_API_API__HOSTS=api.example.com` or `--api.timeout_ms=5000`. Set `TODO_API_KEY` to at
+/// least 32 random bytes to accept it in `X-API-Key` as well, for automation that writes to-dos
+/// as `automation`. It can't reach the admin endpoints.
+namespace todo_api.server
+
+priv const USAGE: str = "usage: todo_api serve [PORT] [--https-redirect] [--SETTING=VALUE]... | todo_api token SUBJECT [--role ROLE]... [--scope SCOPE]..."
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    if args.is_empty() || (args[0] != "serve" && args[0] != "token") || (args[0] == "token" && args.len() < 2) {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    // Every problem at once, each with its setting and where its value came from, never the
+    // value itself.
+    let loaded: Result<todo_api.Settings, config.Error> = try todo_api.load_settings(args)
+    let settings: todo_api.Settings = match loaded {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("todo_api: ${std.text.show(e)}")
+            return 2
+        },
+    }
+    let secret: str = settings.jwt_secret.expose()
+    if args[0] == "token" {
+        let roles: Vec<str> = []
+        let scopes: Vec<str> = []
+        let i: u64 = 2
+        while i + 1 < args.len() {
+            if args[i] == "--role" { roles.push(args[i + 1].clone()) } else if args[i] == "--scope" { scopes.push(args[i + 1].clone()) } else { break }
+            i += 2
+        }
+        if i != args.len() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let now: i64 = std.time.wall_ns() / 1_000_000_000
+        let minted: Result<str, jwt.Error> = try todo_api.dev_token(std.bytes.of_str(secret), args[1], roles, scopes, now)
+        match minted {
+            .Ok(token) => {
+                let wrote: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("$token\n"))
+                return if wrote.is_ok() { 0 } else { 1 }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("todo_api: ${std.text.show(e)}")
+                return 1
+            },
+        }
+    }
+    let verifying: Result<jwt.VerifyingKey, jwt.Error> = try jwt.VerifyingKey.hs256(std.bytes.of_str(secret))
+    let .Ok(key) = verifying else {
+        std.sys.Stdio.eprintln("todo_api: jwt_secret isn't a usable HS256 key")
+        return 2
+    }
+    let api_key: str = if settings.key is .Some(k) { k.expose() } else { "" }
+    let proxies: garlic.harden.ForwardedOptions = todo_api.forwarding()
+    if settings.trusted_proxies is .Some(list) { proxies.trusted_proxies = list.clone() }
+    let port: u16 = settings.port
+    let served: Result<(), str> = try {
+        let api: garlic.stack.ApiOptions = settings.api.apply(todo_api.api_options(todo_api.openapi("1", .V3_2)?, false), "api")?
+        // One document per API version: version 1 at the usual path, version 2 next to it.
+        api.documents = [("/todo_api.openapi/v2.json", todo_api.openapi("2", .V3_2)?)]
+        garlic.versioning.check(api.contract, todo_api.versions())?
+        let https_redirect: bool = api.https_redirect.enabled
+        let registry: metrics.Registry = metrics.Registry.new()
+        defer registry.close()
+        // The store, the authenticator, the rate-limit counters, the cache and the metrics are
+        // shareable, so every thread sees the same to-dos, counts against the same limits,
+        // reuses the same cached answers and records into the same histogram. Each thread
+        // builds its own request pipeline around them.
+        provide {
+            std.tasks.PoolTasks, todo_api.TodoStore.Memory, garlic.validation.Messages.English, garlic.auth.Authenticator.JwtBearer(move key, todo_api.bearer_options()), garlic.auth.Authenticator.AlsoApiKeys(todo_api.api_keys(api_key)),
+            garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxies), garlic.harden.RateLimitStore.Memory(api.rate_limits),
+            garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(todo_api.hybrid_cache()),
+            garlic.observe.HttpMetrics.Registry(move registry.share(), garlic.observe.HttpMetricsOptions {}),
+            garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        } {
+            std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /todo_api.openapi/v1.json and /todo_api.openapi/v2.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
+            if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
+            garlic.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try todo_api.serve_shard(listener, api) }?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        config.Error { issues } => .Err(std.text.show(config.Error { issues })),
+        garlic.harden.ConfigError { message } => .Err(message),
+        garlic.cache.ConfigError { message } => .Err(message),
+        garlic.openapi.DocumentError { message } => .Err(message),
+        garlic.versioning.ConfigError { message } => .Err(message),
+        // Only `metrics.Error` is left: the registry refused the request histogram.
+        e => .Err("metrics: ${std.text.show(e)}"),
+    }
+    if served is .Err(message) {
+        std.sys.Stdio.eprintln("todo_api: $message")
+        return 1
+    }
+    0
+}
