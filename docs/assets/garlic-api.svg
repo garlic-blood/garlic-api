@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 200" width="900" height="200">
+  <title>garlic-api</title>
+  <style>
+    .ink { fill: #2A1215; }
+    .red { fill: #B3122E; }
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-weight: 800; font-size: 120px; letter-spacing: -3px; }
+    @media (prefers-color-scheme: dark) { .ink { fill: #F4EDE1; } .red { fill: #E0425C; } }
+  </style>
+  <g transform="translate(4 8) scale(0.168) translate(-104.52 -78.52)"><g id="garlic" stroke-linejoin="round">
+    <path id="bulb" fill="#F4EDE1" stroke="#2A1215" stroke-width="18" d="M725 128C677 160 620 207 601 247C598 306 602 356 554 404C515 444 443 467 369 515C245 595 156 701 155 822C152 930 218 1015 322 1065C380 1093 431 1096 477 1060C520 1103 573 1122 638 1122C701 1122 751 1103 789 1062C837 1097 885 1098 947 1074C1052 1032 1133 943 1133 826C1135 697 1048 592 934 517C857 465 784 444 741 399C680 338 697 265 705 219Z" />
+    <g id="clove-accents" fill="#B3122E">
+      <path id="left-clove" d="M628 397C593 465 505 510 424 599C345 685 298 783 298 875C298 966 339 1034 413 1073C437 1070 457 1058 475 1042C435 991 425 933 435 865C450 759 510 668 562 575C599 510 625 454 628 397Z" />
+      <path id="right-clove" d="M677 397C711 462 791 506 858 579C935 663 977 758 978 853C979 951 933 1033 854 1074C829 1070 808 1058 790 1043C824 987 842 930 840 867C837 768 789 674 744 584C707 511 682 453 677 397Z" />
+    </g>
+  </g></g>
+  <text x="212" y="142"><tspan class="ink">garlic</tspan><tspan class="red">-api</tspan></text>
+</svg>
