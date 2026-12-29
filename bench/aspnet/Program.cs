@@ -129,7 +129,7 @@ public sealed class NewTodo
     public string? Link { get; set; }
 }
 
-/// plasma's `url: true`: empty, or an absolute http or https URL. .NET's [Url] also accepts ftp.
+/// Garlic's `url: true`: empty, or an absolute http or https URL. .NET's [Url] also accepts ftp.
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class HttpUrlAttribute : ValidationAttribute
 {
@@ -138,7 +138,7 @@ public sealed class HttpUrlAttribute : ValidationAttribute
         || (Uri.TryCreate(s, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps) && u.Host.Length > 0);
 }
 
-/// plasma's `items_required` and `items_max_length`: every item non-blank and at most MaxLength long.
+/// Garlic's `items_required` and `items_max_length`: every item non-blank and at most MaxLength long.
 [AttributeUsage(AttributeTargets.Property)]
 public sealed class ItemsRequiredAttribute : ValidationAttribute
 {
@@ -148,7 +148,7 @@ public sealed class ItemsRequiredAttribute : ValidationAttribute
         value is not IEnumerable<string> items || items.All(s => !string.IsNullOrWhiteSpace(s) && s.Length <= MaxLength);
 }
 
-/// To-dos in memory, like TodoStore.Counter in bench/plasma: a list under a lock, ids from a
+/// To-dos in memory, like TodoStore.Counter in bench/garlic: a list under a lock, ids from a
 /// counter, and everything forgotten once it holds Capacity.
 public sealed class TodoStore
 {

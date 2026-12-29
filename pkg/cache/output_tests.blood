@@ -1,4 +1,4 @@
-namespace plasma.cache
+namespace garlic.cache
 
 @derive(http.Api)
 @http.Api(prefix: "/v1")
@@ -43,7 +43,7 @@ priv layer Counter.Live: Counter {
     fn next() -> u64 { n.fetch_add(1, .AcqRel) + 1 }
 }
 
-priv layer ShopLive: Shop needs { Counter, HybridCache, plasma.authz.Caller } {
+priv layer ShopLive: Shop needs { Counter, HybridCache, garlic.authz.Caller } {
     fn products(page: Option<u64>, sort: Option<str>) -> str { "products page=${page ?? 1} sort=${sort ?? "-"} run=${Counter.next()}" }
     fn me() -> str fails { http.Answered } { "${signed_in()?.subject} run=${Counter.next()}" }
     fn add() -> str {
@@ -59,29 +59,29 @@ priv layer ShopLive: Shop needs { Counter, HybridCache, plasma.authz.Caller } {
     }
     fn live() -> str { "live run=${Counter.next()}" }
     fn forget() -> str fails { http.Answered } {
-        let me: plasma.core.Principal = signed_in()?
+        let me: garlic.core.Principal = signed_in()?
         HybridCache.remove_by_tag("mine:${me.id()}")
         "forgot run=${Counter.next()}"
     }
 }
 
-/// The caller [[SignIn]] put in `plasma.authz.Caller`, or a `401`.
-priv fn signed_in() -> plasma.core.Principal needs { plasma.authz.Caller } fails { http.Answered } {
-    let .Some(p) = plasma.authz.Caller.find() else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+/// The caller [[SignIn]] put in `garlic.authz.Caller`, or a `401`.
+priv fn signed_in() -> garlic.core.Principal needs { garlic.authz.Caller } fails { http.Answered } {
+    let .Some(p) = garlic.authz.Caller.find() else { fail http.Answered { answer: garlic.results.unauthorized("") } }
     p
 }
 
 /// Signs the request in as the subject in `X-User`, handing the caller over through
-/// `plasma.authz.Caller` the way `plasma.authz.Authorize` does.
-priv layer SignIn: http.Exchange needs { http.Exchange, plasma.authz.Caller } {
+/// `garlic.authz.Caller` the way `garlic.authz.Authorize` does.
+priv layer SignIn: http.Exchange needs { http.Exchange, garlic.authz.Caller } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let caller: Option<plasma.core.Principal> = match req.header("X-User") {
-            .Some(u) => .Some(plasma.core.Principal { subject: u, scheme: "Test" }),
+        let caller: Option<garlic.core.Principal> = match req.header("X-User") {
+            .Some(u) => .Some(garlic.core.Principal { subject: u, scheme: "Test" }),
             .None => .None,
         }
-        plasma.authz.Caller.set(caller)
+        garlic.authz.Caller.set(caller)
         let out: http.Outcome = http.Exchange.handle(meta, mut req, body)
-        plasma.authz.Caller.set(.None)
+        garlic.authz.Caller.set(.None)
         out
     }
     ..
@@ -114,7 +114,7 @@ test "a covered GET is answered from the cache, once per value of the query it v
     let opts: OutputCacheOptions = shop_cache()
     let hy: HybridCacheOptions = local()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, garlic.authz.Caller.Slot,
         ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -134,7 +134,7 @@ test "each caller gets their own entries, and credentials without a caller are n
     let opts: OutputCacheOptions = shop_cache()
     let hy: HybridCacheOptions = local()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, garlic.authz.Caller.Slot,
         ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -155,7 +155,7 @@ test "a caller tag removes one caller's entries and leaves everyone else's" {
     let opts: OutputCacheOptions = shop_cache()
     let hy: HybridCacheOptions = local()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, garlic.authz.Caller.Slot,
         ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -171,7 +171,7 @@ test "answers that set cookies, say no-store, fail or are too large are sent but
     let opts: OutputCacheOptions = shop_cache()
     let hy: HybridCacheOptions = local()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, garlic.authz.Caller.Slot,
         ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -191,7 +191,7 @@ test "a kept answer carries a strong ETag, and removing its tag makes the next r
     let opts: OutputCacheOptions = shop_cache()
     let hy: HybridCacheOptions = local()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, plasma.authz.Caller.Slot,
+        std.sim.SimClockStore(), std.sim.SimClock, DistributedCache.None, HybridCache.Memory(hy), Counter.Live, garlic.authz.Caller.Slot,
         ShopLive, Shop.Http.App, http.Exchange.FromApp, OutputCache(Shop.Http.contract(), opts), SignIn,
     } {
         let srv: http.TestServer = http.TestServer.new()?

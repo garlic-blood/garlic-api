@@ -1,11 +1,11 @@
-/// `plasma.jwks`: key sources that fetch an identity provider's signing keys from a JWK Set URL
-/// or through OpenID Connect discovery, with caching. The only part of plasma authentication
+/// `garlic.jwks`: key sources that fetch an identity provider's signing keys from a JWK Set URL
+/// or through OpenID Connect discovery, with caching. The only part of Garlic authentication
 /// that reaches the network.
 Package {
-    name: "plasma.jwks"
+    name: "garlic.jwks"
     version: "0.1.0"
     deps: [
-        Dep { name: "plasma.jose", caps: [.Fs] }
+        Dep { name: "garlic.jose", caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

@@ -1,7 +1,7 @@
-/// `plasma.compress`: response compression and request decompression (.NET's
+/// `garlic.compress`: response compression and request decompression (.NET's
 /// `UseResponseCompression` and `UseRequestDecompression`), with gzip and deflate from `std`.
 Package {
-    name: "plasma.compress"
+    name: "garlic.compress"
     version: "0.1.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

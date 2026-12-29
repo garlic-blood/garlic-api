@@ -1,7 +1,7 @@
 /// [[DistributedCache.Redis]]: the distributed tier in Redis (.NET's
 /// `AddStackExchangeRedisCache`), through Blood's `redis` client. Blood's TLS is pre-alpha and
 /// unaudited, so reach Redis over a private network rather than `rediss://` in production.
-namespace plasma.cache
+namespace garlic.cache
 
 /// Where Redis is and how long to wait for it.
 pub struct RedisOptions {
@@ -91,7 +91,7 @@ priv fn redis_config(options: RedisOptions) -> redis.Config fails { ConfigError 
     config.connect_timeout_ms = options.timeout_ms
     config.read_timeout_ms = options.timeout_ms
     config.write_timeout_ms = options.timeout_ms
-    config.client_name = "plasma.cache"
+    config.client_name = "garlic.cache"
     config
 }
 

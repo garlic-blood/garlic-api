@@ -3,7 +3,7 @@
 /// [[ConditionalRequests]] answers `304 Not Modified` to a client whose copy is still current
 /// (RFC 9110 conditional requests, which .NET's response caching and output caching
 /// middleware answer for their own entries).
-namespace plasma.cache
+namespace garlic.cache
 
 /// The `Cache-Control` and `Vary` an endpoint's successful `GET` answers carry.
 @derive(Eq, Show)
@@ -31,7 +31,7 @@ pub fn response_cache_group(group: str, cache_control: str) -> ResponseCacheRule
 
 /// Adds each covered endpoint's `Cache-Control` and `Vary` to its `2xx` answers to `GET` and
 /// `HEAD`, unless the handler set `Cache-Control` itself. An operation's rule beats a group's,
-/// and a longer group beats a shorter one. Provide it before `plasma.harden.SecurityHeaders`
+/// and a longer group beats a shorter one. Provide it before `garlic.harden.SecurityHeaders`
 /// in the `provide` list, so its `no-store` default applies only to endpoints without a rule.
 /// Refuses to start on a rule naming an operation or group the API doesn't have, or an invalid
 /// header value.

@@ -1,4 +1,4 @@
-namespace plasma.core
+namespace garlic.core
 
 test "a principal's id tells apart schemes, issuers and subjects, even with separator characters" {
     let key: Principal = Principal { subject: "ada", scheme: "ApiKey" }

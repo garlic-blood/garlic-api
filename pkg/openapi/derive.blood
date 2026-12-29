@@ -1,4 +1,4 @@
-/// `@derive(plasma.openapi.Schemas)`: JSON Schemas for a `@derive(http.Api)` service, worked out
+/// `@derive(garlic.openapi.Schemas)`: JSON Schemas for a `@derive(http.Api)` service, worked out
 /// at compile time from its operations' types and doc comments.
 ///
 /// `http.Api` describes routes and parameter locations but not the shape of the types they carry.
@@ -10,7 +10,7 @@
 /// A deriver only sees doc comments and attributes on the type it's attached to, so the types
 /// an operation refers to get no descriptions, and a field renamed with `@std.Json(rename: ...)`
 /// keeps its Blood name in the schema.
-namespace plasma.openapi
+namespace garlic.openapi
 
 /// Derive it next to `http.Api` to emit `fn {T}.schemas() -> str`, which [[document]] takes.
 /// The text is JSON:
@@ -19,8 +19,8 @@ namespace plasma.openapi
 ///      "operations": {"get": {"doc": "...", "params": {"id": {...}}, "result": {...}}}}
 ///
 /// `result` is `null` for an operation that answers with no content, and `{"stream": ...}` with
-/// the event's schema for one that returns a `plasma.sse.Stream`.
-@deriver(plasma.openapi.derive_schemas, outputs: ["fn {T}.schemas"])
+/// the event's schema for one that returns a `garlic.sse.Stream`.
+@deriver(garlic.openapi.derive_schemas, outputs: ["fn {T}.schemas"])
 pub trait Schemas {}
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
@@ -53,7 +53,7 @@ priv struct Components {
 
 priv fn describe(s: std.meta.Schema) -> str fails { std.meta.Refused } {
     let std.meta.DefShape.Service { ops, doc, .. } = std.meta.def_info(s, s.target).shape else {
-        fail refuse("", "derive plasma.openapi.Schemas on a service that also derives http.Api")
+        fail refuse("", "derive garlic.openapi.Schemas on a service that also derives http.Api")
     }
     let comps: Components = Components {}
     let operations: str = ""
@@ -78,7 +78,7 @@ priv fn result_of(s: std.meta.Schema, t: std.meta.Ty, mut comps: Components, at:
             let i: std.meta.DefInfo = std.meta.def_info(s, def)
             if i.path == "http.With" && args.len() == 1 { return result_of(s, args[0], mut comps, at)? }
             // A stream's events, which `document` describes as `text/event-stream` items.
-            if i.path == "plasma.sse.Stream" && args.len() == 1 { return "{\"stream\":${schema_of(s, args[0], mut comps, at, 0)?}}" }
+            if i.path == "garlic.sse.Stream" && args.len() == 1 { return "{\"stream\":${schema_of(s, args[0], mut comps, at, 0)?}}" }
             schema_of(s, t, mut comps, at, 0)?
         },
         _ => schema_of(s, t, mut comps, at, 0)?,

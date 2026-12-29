@@ -1,4 +1,4 @@
-namespace plasma.jose
+namespace garlic.jose
 
 /// The claim checks an API would use, at Unix time `now`.
 priv fn policy(now: i64) -> jwt.Validation {

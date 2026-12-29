@@ -1,7 +1,7 @@
-/// `plasma.sse`: typed Server-Sent Events results (.NET's `TypedResults.ServerSentEvents<T>`),
+/// `garlic.sse`: typed Server-Sent Events results (.NET's `TypedResults.ServerSentEvents<T>`),
 /// with event ids, `Last-Event-ID` resumption and `retry`, on every thread of a server.
 Package {
-    name: "plasma.sse"
+    name: "garlic.sse"
     version: "0.1.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

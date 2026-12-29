@@ -1,4 +1,4 @@
-namespace plasma.cache
+namespace garlic.cache
 
 @derive(std.Json, Eq, Show)
 priv struct Weather {
@@ -114,7 +114,7 @@ test "removing a key removes it from both tiers" {
         set("w:oslo", oslo(3), EntryOptions {})
         HybridCache.remove("w:oslo")
         assert get<Weather>("w:oslo") is .None
-        assert DistributedCache.get("plasma:w:oslo") is .None
+        assert DistributedCache.get("garlic:w:oslo") is .None
     }
 }
 

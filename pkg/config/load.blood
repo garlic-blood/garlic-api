@@ -1,6 +1,6 @@
 /// Reading a settings struct through [[ConfigProvider]], guided by its JSON Schema, as Effect's
 /// `Config.schema` reads a `Schema.Struct`.
-namespace plasma.config
+namespace garlic.config
 
 /// Reads `T` from the provider under `path`, such as `""` for the root or `"database"` for a
 /// section, as Effect's `Config.nested`. Each field is looked up at its path; a field no source
@@ -12,12 +12,12 @@ pub fn load<T: std.Json + std.JsonSchema>(path: str) -> T needs { ConfigProvider
     decode<T>(read, path)?
 }
 
-/// [[load]], then the type's `plasma.validation` rules, as .NET's `ValidateOnStart()`. A broken
+/// [[load]], then the type's `garlic.validation` rules, as .NET's `ValidateOnStart()`. A broken
 /// rule fails like a malformed value: with the path, the rule's message and the value's source.
-pub fn load_valid<T: std.Json + std.JsonSchema + plasma.validation.Validate>(path: str) -> T needs { ConfigProvider, plasma.validation.Messages } fails { config.Error } {
+pub fn load_valid<T: std.Json + std.JsonSchema + garlic.validation.Validate>(path: str) -> T needs { ConfigProvider, garlic.validation.Messages } fails { config.Error } {
     let read: Read = read_all(std.JsonSchema.json_schema<T>(), path)?
     let value: T = decode<T>(read, path)?
-    let errors: plasma.validation.Errors = plasma.validation.Errors.new()
+    let errors: garlic.validation.Errors = garlic.validation.Errors.new()
     value.validate(mut errors)
     if errors.is_empty() { return value }
     let err: config.Error = config.Error.new()
@@ -26,7 +26,7 @@ pub fn load_valid<T: std.Json + std.JsonSchema + plasma.validation.Validate>(pat
         err.push(config.Issue {
             key: key.clone(),
             kind: .InvalidValue,
-            message: plasma.validation.Messages.message(v.field, v.rule),
+            message: garlic.validation.Messages.message(v.field, v.rule),
             origin: origin_of(read, key),
             secret: true,
         })

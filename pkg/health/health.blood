@@ -3,7 +3,7 @@
 /// can do useful work, by running the app's [[HealthChecks]]. Kubernetes restarts a pod that
 /// fails liveness and only stops routing to one that fails readiness, so keep dependencies
 /// out of liveness.
-namespace plasma.health
+namespace garlic.health
 
 /// One check's verdict, as .NET's `HealthStatus`.
 @derive(Copy, Eq, Show)
@@ -109,8 +109,8 @@ pub fn report(results: Vec<CheckResult>, details: bool) -> http.Response {
 
 /// `MapHealthChecks` for both endpoints: answers `GET` and `HEAD` on their paths from the
 /// request head, before routing, authentication or the body. Provide it after
-/// `plasma.authz.Authorize` and the rate limits, so probes don't need credentials and aren't
-/// counted, and inside `plasma.observe.RequestLog` if probes should be logged.
+/// `garlic.authz.Authorize` and the rate limits, so probes don't need credentials and aren't
+/// counted, and inside `garlic.observe.RequestLog` if probes should be logged.
 pub layer Health(options: HealthOptions): http.Exchange needs { http.Exchange, HealthChecks } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if !(req.method() is .Get || req.method() is .Head) { return http.Exchange.check_head(meta, req) }

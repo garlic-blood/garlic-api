@@ -7,14 +7,14 @@
 ///     fn upload(req: http.Request) -> Avatar fails { http.Answered }
 ///
 ///     fn upload(req: http.Request) -> Avatar fails { http.Answered } {
-///         let form: plasma.forms.MultipartForm = plasma.forms.read(req)?
-///         let .Some(photo) = form.file("photo") else { fail plasma.forms.missing("photo") }
+///         let form: garlic.forms.MultipartForm = garlic.forms.read(req)?
+///         let .Some(photo) = form.file("photo") else { fail garlic.forms.missing("photo") }
 ///         ...
 ///     }
 ///
 /// The route's `max_body` caps the whole body; [[Limits]] caps parts, files and fields inside
 /// it, as .NET's `FormOptions` does. Everything is held in memory.
-namespace plasma.forms
+namespace garlic.forms
 
 /// One uploaded file: .NET's `IFormFile`.
 @derive(Eq, Show)

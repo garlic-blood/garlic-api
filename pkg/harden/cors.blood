@@ -1,7 +1,7 @@
 /// Named CORS policies per endpoint, .NET's `AddCors(o => o.AddPolicy(...))` with
 /// `RequireCors(name)` and `DisableCors()`, and `WithExposedHeaders`. Rules attach policies by
 /// operation or route group, as rate-limit rules do.
-namespace plasma.harden
+namespace garlic.harden
 
 /// A named CORS policy: what [[Cors]] takes, plus the response headers browser scripts may
 /// read. Without `Access-Control-Expose-Headers`, scripts see only the CORS-safelisted
@@ -53,7 +53,7 @@ pub struct CorsOptions {
 /// [[Cors]] with a policy per endpoint: answers preflights with the policy of the endpoint the
 /// browser asks about (by path and `Access-Control-Request-Method`), and adds that endpoint's
 /// CORS headers, exposed headers included, to every answer, refusals from
-/// `plasma.authz.Authorize` and the rate limits included. An operation's rule beats a group's,
+/// `garlic.authz.Authorize` and the rate limits included. An operation's rule beats a group's,
 /// and a longer group beats a shorter one. Provide it where [[Cors]] goes: after `Authorize`
 /// and the rate limits. Refuses to start on a rule naming an operation, group or policy that
 /// doesn't exist, or two policies with one name.

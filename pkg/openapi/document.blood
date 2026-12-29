@@ -2,10 +2,10 @@
 ///
 /// [[document]] joins three things an app already has: the route contract `@derive(http.Api)`
 /// emits (paths, parameter locations, statuses, error types), the schemas
-/// `@derive(plasma.openapi.Schemas)` works out at compile time, and the `plasma.authz` rules,
+/// `@derive(garlic.openapi.Schemas)` works out at compile time, and the `garlic.authz` rules,
 /// so every operation shows the security, scopes and `401`/`403` answers `Authorize` enforces.
 /// [[Serve]] answers the document at `/openapi/v1.json`.
-namespace plasma.openapi
+namespace garlic.openapi
 
 /// The document's `info`.
 pub struct Info {
@@ -16,13 +16,13 @@ pub struct Info {
 
 /// How callers authenticate, published under `components.securitySchemes`. Every protected
 /// operation lists each scheme as an alternative, or only the ones its policies accept
-/// (`plasma.authz.Policy.accept_schemes`), which must then be named as the `Authenticator`
+/// (`garlic.authz.Policy.accept_schemes`), which must then be named as the `Authenticator`
 /// names them, such as `"Bearer"` and `"ApiKey"`.
 @derive(Eq, Show)
 pub enum SecurityScheme {
-    /// `Authorization: Bearer`, as `plasma.auth.Authenticator.JwtBearer` reads it.
+    /// `Authorization: Bearer`, as `garlic.auth.Authenticator.JwtBearer` reads it.
     Bearer { format: str = "JWT" },
-    /// A key in a header, as `plasma.auth.Authenticator.ApiKeys` reads it.
+    /// A key in a header, as `garlic.auth.Authenticator.ApiKeys` reads it.
     ApiKey { header: str = "X-API-Key" },
     /// OpenID Connect discovery at `url`.
     OpenIdConnect { url: str },
@@ -47,14 +47,14 @@ pub struct Options {
     pub servers: Vec<str> = [],
     /// Security schemes by name, such as `("bearer", SecurityScheme.Bearer {})`.
     pub security: Vec<(str, SecurityScheme)> = [],
-    /// The rules `plasma.authz.Authorize` enforces. Leave it empty for an API without
+    /// The rules `garlic.authz.Authorize` enforces. Leave it empty for an API without
     /// authorization, and every operation is shown as public.
-    pub authorization: Option<plasma.authz.AuthorizationOptions> = .None,
+    pub authorization: Option<garlic.authz.AuthorizationOptions> = .None,
     /// Schemas that replace the derived ones, by component name, such as
-    /// `("NewTodo", NewTodo.json_schema())` for a type that derives `plasma.validation.Validate`,
+    /// `("NewTodo", NewTodo.json_schema())` for a type that derives `garlic.validation.Validate`,
     /// so the document shows its validation rules.
     pub types: Vec<(str, str)> = [],
-    /// Statuses of error types in `fails` rows besides `plasma.results`' own, by type name as
+    /// Statuses of error types in `fails` rows besides `garlic.results`' own, by type name as
     /// the contract spells it, such as `("Gone", 410)`.
     pub errors: Vec<(str, u16)> = [],
 }
@@ -76,9 +76,9 @@ pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options)
         let .Ok(v) = parsed else { fail DocumentError { message: "a schemas text isn't valid JSON" } }
         derived.push(v)
     }
-    let plan: Option<plasma.authz.Plan> = .None
+    let plan: Option<garlic.authz.Plan> = .None
     if options.authorization is .Some(a) {
-        let compiled: Result<plasma.authz.Plan, plasma.authz.ConfigError> = try plasma.authz.Plan.compile(contract, a)
+        let compiled: Result<garlic.authz.Plan, garlic.authz.ConfigError> = try garlic.authz.Plan.compile(contract, a)
         match compiled {
             .Ok(p) => {
                 if !options.security.is_empty() {
@@ -167,10 +167,10 @@ pub fn document(contract: http.ApiContract, schemas: Vec<str>, options: Options)
 /// RFC 9457 problem details, as `http.Response.status_problem` writes them.
 priv const PROBLEM: str = "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"}}}"
 
-/// .NET's `HttpValidationProblemDetails`, as `plasma.validation.validation_problem` writes it.
+/// .NET's `HttpValidationProblemDetails`, as `garlic.validation.validation_problem` writes it.
 priv const VALIDATION_PROBLEM: str = "{\"allOf\":[{\"$$ref\":\"#/components/schemas/ProblemDetails\"},{\"type\":\"object\",\"properties\":{\"errors\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},\"required\":[\"errors\"]}]}"
 
-priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Value>, plan: Option<plasma.authz.Plan>, options: Options) -> str {
+priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Value>, plan: Option<garlic.authz.Plan>, options: Options) -> str {
     let described: Option<std.json.Value> = .None
     for d in derived {
         if field(d, "operations") is .Some(ops) && field(ops, ep.operation) is .Some(op) {
@@ -208,7 +208,7 @@ priv fn operation(ep: http.EndpointContract, tag: str, derived: Vec<std.json.Val
     for e in ep.errors {
         if error_status(e, options) is .Some(status) { add_response(mut responses, status, problem_response(status, "ProblemDetails")) }
     }
-    let need: plasma.authz.Requirement = match plan {
+    let need: garlic.authz.Requirement = match plan {
         .Some(p) => p.requirement(ep.method, ep.path),
         .None => .Anonymous,
     }
@@ -303,7 +303,7 @@ priv fn add_response(mut responses: Vec<(u16, str)>, status: u16, json: str) {
     responses.push((status, json.clone()))
 }
 
-/// The status of error type `name`: `plasma.results`' types, then `options.errors`.
+/// The status of error type `name`: `garlic.results`' types, then `options.errors`.
 priv fn error_status(name: str, options: Options) -> Option<u16> {
     for e in options.errors {
         if e.0 == name { return .Some(e.1) }
@@ -403,7 +403,7 @@ pub struct ServeOptions {
 }
 
 /// `MapOpenApi()`: answers `GET options.path` with `document` and passes every other request
-/// to the exchange below. Provide it outside `plasma.authz.Authorize` for a public document, as
+/// to the exchange below. Provide it outside `garlic.authz.Authorize` for a public document, as
 /// .NET's is by default, or inside it to require a signed-in caller. An empty `document` serves
 /// nothing and passes every request through.
 pub layer Serve(document: str, options: ServeOptions): http.Exchange needs { http.Exchange } {

@@ -1,4 +1,4 @@
-namespace plasma.auth
+namespace garlic.auth
 
 /// Answers `/me` with the caller: id, roles, scopes and claims.
 @derive(http.Api)
@@ -11,7 +11,7 @@ pub service AuthProbe {
 
 priv layer AuthProbeLive: AuthProbe needs { Authenticator } {
     fn me(req: http.Request) -> str fails { http.Answered } {
-        let p: plasma.core.Principal = user(req)?
+        let p: garlic.core.Principal = user(req)?
         let claims: Vec<str> = ["${c.0}=${c.1}" for c in p.claims]
         "${p.id()} roles=${std.text.join(p.roles, ",")} scopes=${std.text.join(p.scopes, ",")} ${std.text.join(claims, ",")}"
     }
@@ -72,7 +72,7 @@ test "token_type: at+jwt accepts only access tokens, and by default any typ pass
 }
 
 test "API keys and tokens with the same subject are different callers" {
-    let keys: ApiKeyOptions = ApiKeyOptions { keys: [ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "" } }] }
+    let keys: ApiKeyOptions = ApiKeyOptions { keys: [ApiKey { key: "k-ada-0123456789", principal: garlic.core.Principal { subject: "ada", scheme: "" } }] }
     let key_id: str = provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         srv.call(http.TestReq.get("/me").header("X-API-Key", "k-ada-0123456789")).body_text()?
@@ -87,7 +87,7 @@ test "API keys and tokens with the same subject are different callers" {
 }
 
 test "a refused or missing API key gets a challenge naming the header" {
-    let keys: ApiKeyOptions = ApiKeyOptions { header: "X-Key", keys: [ApiKey { key: "k-ops-0123456789", principal: plasma.core.Principal { subject: "ops", scheme: "" } }] }
+    let keys: ApiKeyOptions = ApiKeyOptions { header: "X-Key", keys: [ApiKey { key: "k-ops-0123456789", principal: garlic.core.Principal { subject: "ops", scheme: "" } }] }
     provide { Authenticator.ApiKeys(keys), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let missing = srv.get("/me")
@@ -100,8 +100,8 @@ test "a refused or missing API key gets a challenge naming the header" {
 
 test "API key digests are taken once, when the layer is provided" {
     let keys: ApiKeyOptions = ApiKeyOptions { keys: [
-        ApiKey { key: "k-one-0123456789", principal: plasma.core.Principal { subject: "one", scheme: "" } },
-        ApiKey { key: "k-two-0123456789", principal: plasma.core.Principal { subject: "two", scheme: "" } },
+        ApiKey { key: "k-one-0123456789", principal: garlic.core.Principal { subject: "one", scheme: "" } },
+        ApiKey { key: "k-two-0123456789", principal: garlic.core.Principal { subject: "two", scheme: "" } },
     ] }
     let made: Vec<KnownKey> = known_keys(keys)
     assert made.len() == 2
@@ -110,9 +110,9 @@ test "API key digests are taken once, when the layer is provided" {
 }
 
 test "JwtBearerKeys accepts PyJWT's RSA, PSS, ECDSA and EdDSA access tokens and refuses ID tokens" {
-    let keys: Vec<plasma.jose.JwtKey> = plasma.jose.jwk_set(JWKS_V1)?
+    let keys: Vec<garlic.jose.JwtKey> = garlic.jose.jwk_set(JWKS_V1)?
     let options: JwtBearerOptions = JwtBearerOptions { issuer: FIX_ISSUER, audience: FIX_AUDIENCE, token_type: .Some("at+jwt") }
-    provide { std.sys.Clock.Fixed, plasma.jose.JwtKeys.Static(keys), Authenticator.JwtBearerKeys(options), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
+    provide { std.sys.Clock.Fixed, garlic.jose.JwtKeys.Static(keys), Authenticator.JwtBearerKeys(options), AuthProbeLive, AuthProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         for token in [RS256_TOKEN, RS384_TOKEN, PS256_TOKEN, PS384_TOKEN, ES256_TOKEN, ES384_TOKEN, EDDSA_TOKEN] {
             let me = srv.call(http.TestReq.get("/me").bearer(token))
@@ -167,7 +167,7 @@ priv fn which(srv: http.TestServer, move req: http.TestReq) -> str needs { http.
 
 test "with a token scheme and API keys, the first scheme that recognizes a credential decides" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let keys: ApiKeyOptions = ApiKeyOptions { keys: [ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "" } }] }
+    let keys: ApiKeyOptions = ApiKeyOptions { keys: [ApiKey { key: "k-ada-0123456789", principal: garlic.core.Principal { subject: "ada", scheme: "" } }] }
     provide { std.sys.Clock.Fixed, Authenticator.JwtBearer(move key, JwtBearerOptions { scheme: "Local", issuer: "iss", audience: "aud" }), Authenticator.AlsoApiKeys(keys), SchemeProbeLive, SchemeProbe.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         assert [s.name.clone() for s in Authenticator.schemes()] == ["ApiKey", "Local"]
@@ -227,7 +227,7 @@ test "a 401 challenges once per accepted scheme, and bearer schemes share one ch
 }
 
 test "an endpoint limited to some schemes treats callers from others as anonymous" {
-    let ada: plasma.core.Principal = plasma.core.Principal { subject: "ada", scheme: "ApiKey" }
+    let ada: garlic.core.Principal = garlic.core.Principal { subject: "ada", scheme: "ApiKey" }
     assert accepted_result(.Success(ada.clone()), []) == .Success(ada.clone())
     assert accepted_result(.Success(ada.clone()), ["ApiKey"]) == .Success(ada.clone())
     assert accepted_result(.Success(ada), ["Bearer"]) == .NoResult

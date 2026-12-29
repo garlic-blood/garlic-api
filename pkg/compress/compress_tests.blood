@@ -1,4 +1,4 @@
-namespace plasma.compress
+namespace garlic.compress
 
 test "the acceptable coding with the highest q wins, gzip on a tie" {
     assert negotiate("gzip") == .Some(.Gzip)

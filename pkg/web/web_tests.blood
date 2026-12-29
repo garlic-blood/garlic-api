@@ -1,4 +1,4 @@
-namespace plasma.web
+namespace garlic.web
 
 @derive(Copy, Eq, Show)
 pub enum WebTestMsg { Bump }
@@ -13,7 +13,7 @@ pub service WebTest {
 
     @http.post(path: "/notes", public: true)
     @http.request(req)
-    fn post_note(req: http.Request) -> http.Response fails { plasma.results.Forbidden }
+    fn post_note(req: http.Request) -> http.Response fails { garlic.results.Forbidden }
 
     @http.get(path: "/assets/*path", public: true)
     @http.request(req)
@@ -34,7 +34,7 @@ priv layer WebTestLive: WebTest needs { Assets } {
         )
         render(web.Head.new("Island"), v)
     }
-    fn post_note(req: http.Request) -> http.Response fails { plasma.results.Forbidden } {
+    fn post_note(req: http.Request) -> http.Response fails { garlic.results.Forbidden } {
         check_same_origin(req, "https://notes.example")?
         redirect("/")
     }
@@ -42,8 +42,8 @@ priv layer WebTestLive: WebTest needs { Assets } {
 }
 
 test "a page without client behaviour is escaped HTML with no script and its own CSP, kept under SecurityHeaders" {
-    let policy: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {}
-    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp, plasma.harden.SecurityHeaders(policy) } {
+    let policy: garlic.harden.HeaderPolicy = garlic.harden.HeaderPolicy {}
+    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp, garlic.harden.SecurityHeaders(policy) } {
         let srv: http.TestServer = http.TestServer.new()?
         let res: http.TestRes = srv.get("/plain")
         assert res.status == 200 && res.content_type() == .Some("text/html; charset=utf-8")

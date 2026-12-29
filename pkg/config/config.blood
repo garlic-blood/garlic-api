@@ -4,11 +4,11 @@
 /// The two halves are Effect's. A settings struct says what an app needs: its fields, their
 /// types, and their defaults. It derives `std.Json` and `std.JsonSchema`, and nothing else:
 ///
-///     @derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+///     @derive(std.Json, std.JsonSchema, garlic.validation.Validate)
 ///     pub struct Settings {
 ///         pub port: u16 = 8080,
-///         @plasma.validation.Validate(min_length: 32)
-///         pub jwt_secret: plasma.config.Secret = plasma.config.Secret.none(),
+///         @garlic.validation.Validate(min_length: 32)
+///         pub jwt_secret: garlic.config.Secret = garlic.config.Secret.none(),
 ///         pub limits: Limits = Limits {},
 ///     }
 ///
@@ -19,17 +19,17 @@
 /// [[load]] or [[load_valid]] reads every path the struct's schema names, decodes the values, and
 /// fails with every problem at once, each with its path and the source it came from:
 ///
-///     provide { plasma.config.ConfigProvider.From([
+///     provide { garlic.config.ConfigProvider.From([
 ///         .Values { snapshot: config.load_toml_file("todo_api.toml", true)? },
 ///         .Env { prefix: "TODO_API_" },
 ///         .Args { args: std.os.args() },
 ///     ]) } {
-///         let settings: Settings = plasma.config.load_valid<Settings>("")?
+///         let settings: Settings = garlic.config.load_valid<Settings>("")?
 ///     }
 ///
 /// Values are never echoed: an error names the path, what was expected and where the value came
 /// from, and a [[Secret]] shows and encodes as `<REDACTED>`.
-namespace plasma.config
+namespace garlic.config
 
 /// The raw text at a path, and where it came from.
 pub struct Found {

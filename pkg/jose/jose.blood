@@ -4,10 +4,10 @@
 /// algorithms and picks the key by `kid` from a [[JwtKeys]] source.
 ///
 /// Nothing here can reach the network or the clock: [[verify]] takes the time inside its
-/// `jwt.Validation`, and sources that fetch keys live in `plasma.jwks`. Header parameters that
+/// `jwt.Validation`, and sources that fetch keys live in `garlic.jwks`. Header parameters that
 /// point at keys (`jku`, `x5u`, `jwk`, `x5c`) are ignored, so a token can't choose the key that
 /// verifies it.
-namespace plasma.jose
+namespace garlic.jose
 
 /// A JWS algorithm this package verifies (RFC 7518, RFC 8037).
 @derive(Copy, Eq, Show)
@@ -191,7 +191,7 @@ priv fn without_leading_zeros(b: Vec<u8>) -> Vec<u8> {
 
 // ── Key sources ─────────────────────────────────────────────────────────────────────────────
 
-/// Where verification gets its keys: [[JwtKeys.Static]] here, or a source in `plasma.jwks`
+/// Where verification gets its keys: [[JwtKeys.Static]] here, or a source in `garlic.jwks`
 /// that fetches an identity provider's keys.
 pub shareable service JwtKeys {
     /// The keys that may have signed a token naming `kid` ([[JwtKey.matches]]). A source that
@@ -200,7 +200,7 @@ pub shareable service JwtKeys {
     fn find(kid: Option<str>) -> Vec<JwtKey>
 }
 
-/// A fixed set of keys, such as `plasma.jose.jwk_set(text)?` for a key set read at startup.
+/// A fixed set of keys, such as `garlic.jose.jwk_set(text)?` for a key set read at startup.
 pub layer JwtKeys.Static(keys: Vec<JwtKey>): JwtKeys {
     fn find(kid: Option<str>) -> Vec<JwtKey> {
         let out: Vec<JwtKey> = []

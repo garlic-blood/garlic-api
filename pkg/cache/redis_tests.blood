@@ -1,4 +1,4 @@
-namespace plasma.cache
+namespace garlic.cache
 
 /// A port nothing listens on, so connecting is refused at once.
 priv const DEAD_REDIS: str = "redis://127.0.0.1:1"
@@ -14,7 +14,7 @@ test "with Redis down, the cache keeps answering from the local tier and the fac
         assert get_or_create("n", EntryOptions {}) { => 2u64 } == 1
         assert get_or_create("m", EntryOptions {}) { => 3u64 } == 3
         HybridCache.remove_by_tag("t")
-        assert DistributedCache.get("plasma:n") is .None
+        assert DistributedCache.get("garlic:n") is .None
     }
 }
 

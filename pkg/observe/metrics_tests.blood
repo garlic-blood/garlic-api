@@ -1,4 +1,4 @@
-namespace plasma.observe
+namespace garlic.observe
 
 /// Buckets that split 1.25 ms from 2.5 ms, so tests see which bucket each request landed in.
 priv fn test_metrics() -> HttpMetricsOptions { HttpMetricsOptions { buckets: [0.001, 0.002, 0.005] } }
@@ -102,7 +102,7 @@ test "the store refuses buckets out of order and a registry that already has the
 }
 
 /// One request to `/items/1` through a freshly built stack around the store provided outside, as
-/// each thread of `plasma.host.serve_parallel` builds its own.
+/// each thread of `garlic.host.serve_parallel` builds its own.
 priv fn through_own_stack() -> u16 needs { HttpMetrics, std.sim.ClockCtrl, std.sys.Clock } fails { http.RouteConflict } {
     provide { LogTestLive, LogTest.Http.App, http.Exchange.FromApp, RequestMetrics } {
         let srv: http.TestServer = http.TestServer.new()?

@@ -6,119 +6,119 @@
 /// the defaults share, and any layers that belong inside authorization, such as an output cache.
 /// [[serve_api_on]] wraps all of that in the defaults and serves it on one thread's listener:
 ///
-///     provide { std.Log.Null, plasma.observe.TaggedLog, plasma.authz.Caller.Slot, AppChecks, AppHandlers, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
-///         plasma.stack.serve_api_on(listener, api)?
+///     provide { std.Log.Null, garlic.observe.TaggedLog, garlic.authz.Caller.Slot, AppChecks, AppHandlers, http.Exchange.FromApp, http.SseHub.None, http.Ticker.None } {
+///         garlic.stack.serve_api_on(listener, api)?
 ///     }
 ///
 /// The app also provides `http.SseHub` and `http.Ticker`, because they belong to what it serves:
-/// an MCP endpoint shares its `http.SseHub` and forwards notifications with `mcp.http.Relay`,
+/// an MCP endpoint shares its `http.SseHub` and forwards notifications with `garlic.mcp.http.Relay`,
 /// and a ticker that answers `http.TickAction.Stop` drains the server for a graceful shutdown.
 ///
 /// Blood binds a layer's `needs` where it is provided, so the defaults can't reach inside the
-/// app's own layers, and the app provides `plasma.authz.Caller.Slot` itself, before the handlers
-/// that read the caller. It also provides `plasma.observe.TaggedLog` above its log sink, so the
-/// lines its handlers write join their request, or `plasma.observe.RequestContext.None` to leave
+/// app's own layers, and the app provides `garlic.authz.Caller.Slot` itself, before the handlers
+/// that read the caller. It also provides `garlic.observe.TaggedLog` above its log sink, so the
+/// lines its handlers write join their request, or `garlic.observe.RequestContext.None` to leave
 /// them as they are. For the same reason, services every thread shares, such as
-/// `plasma.harden.RateLimitStore` and `plasma.observe.HttpMetrics`, are provided once around
-/// `plasma.host.serve_parallel`.
-namespace plasma.stack
+/// `garlic.harden.RateLimitStore` and `garlic.observe.HttpMetrics`, are provided once around
+/// `garlic.host.serve_parallel`.
+namespace garlic.stack
 
 /// What [[serve_api_on]] serves and how each default behaves. Every field has a default, so an
 /// app sets only `contract`, `authorization` and what it tunes.
 pub struct ApiOptions {
     /// The API, from `{T}.Http.contract()`.
     pub contract: http.ApiContract,
-    /// Policies and rules for `plasma.authz.Authorize`.
-    pub authorization: plasma.authz.AuthorizationOptions = plasma.authz.AuthorizationOptions {},
+    /// Policies and rules for `garlic.authz.Authorize`.
+    pub authorization: garlic.authz.AuthorizationOptions = garlic.authz.AuthorizationOptions {},
     /// The `Host` values answered; any other gets `400`, which also stops DNS rebinding.
     pub hosts: Vec<str> = ["localhost", "127.0.0.1", "[::1]"],
     /// Security headers on every answer.
-    pub headers: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {},
+    pub headers: garlic.harden.HeaderPolicy = garlic.harden.HeaderPolicy {},
     /// Browser origins allowed per endpoint. No policies means no CORS headers.
-    pub cors: plasma.harden.CorsOptions = plasma.harden.CorsOptions {},
+    pub cors: garlic.harden.CorsOptions = garlic.harden.CorsOptions {},
     /// Rate limits per endpoint. No policies means none.
-    pub rate_limits: plasma.harden.RateLimitOptions = plasma.harden.RateLimitOptions {},
+    pub rate_limits: garlic.harden.RateLimitOptions = garlic.harden.RateLimitOptions {},
     /// Request timeouts: 30 seconds unless a rule says otherwise.
-    pub timeouts: plasma.harden.TimeoutOptions = plasma.harden.TimeoutOptions { default_ms: 30_000 },
+    pub timeouts: garlic.harden.TimeoutOptions = garlic.harden.TimeoutOptions { default_ms: 30_000 },
     /// Redirects plain-http requests to https. Off by default, since it needs TLS in front.
-    pub https_redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: false },
+    pub https_redirect: garlic.harden.HttpsRedirectOptions = garlic.harden.HttpsRedirectOptions { enabled: false },
     /// Compresses answers clients accept compressed.
-    pub compression: plasma.compress.CompressionOptions = plasma.compress.CompressionOptions {},
+    pub compression: garlic.compress.CompressionOptions = garlic.compress.CompressionOptions {},
     /// Decompresses request bodies, up to a limit.
-    pub decompression: plasma.compress.DecompressionOptions = plasma.compress.DecompressionOptions {},
+    pub decompression: garlic.compress.DecompressionOptions = garlic.compress.DecompressionOptions {},
     /// `Cache-Control` per endpoint or group. None by default.
-    pub response_cache: Vec<plasma.cache.ResponseCacheRule> = [],
+    pub response_cache: Vec<garlic.cache.ResponseCacheRule> = [],
     /// `ETag`s and `304`s for successful `GET`s.
-    pub conditional: plasma.cache.ConditionalOptions = plasma.cache.ConditionalOptions {},
+    pub conditional: garlic.cache.ConditionalOptions = garlic.cache.ConditionalOptions {},
     /// Where liveness and readiness are probed.
-    pub health: plasma.health.HealthOptions = plasma.health.HealthOptions {},
+    pub health: garlic.health.HealthOptions = garlic.health.HealthOptions {},
     /// The OpenAPI document, served publicly at `openapi_options.path`. Empty means none.
     pub openapi: str = "",
-    pub openapi_options: plasma.openapi.ServeOptions = plasma.openapi.ServeOptions {},
+    pub openapi_options: garlic.openapi.ServeOptions = garlic.openapi.ServeOptions {},
     /// More documents, served publicly at their paths, such as one per API version from
-    /// `plasma.versioning.document`: `[("/openapi/v2.json", v2)]`.
+    /// `garlic.versioning.document`: `[("/openapi/v2.json", v2)]`.
     pub documents: Vec<(str, str)> = [],
     /// What each request's log line records.
-    pub request_log: plasma.observe.RequestLogOptions = plasma.observe.RequestLogOptions {},
+    pub request_log: garlic.observe.RequestLogOptions = garlic.observe.RequestLogOptions {},
     /// How the server runs, such as its tick interval.
     pub serve: http.ServeOptions = http.ServeOptions {},
 }
 
 /// Serves the `http.Exchange` the app provides on `listener`, one thread of
-/// `plasma.host.serve_parallel`, inside the defaults. From the app outward, each layer wraps the
+/// `garlic.host.serve_parallel`, inside the defaults. From the app outward, each layer wraps the
 /// one before it:
 ///
-/// 1. `plasma.compress.RequestDecompression`: handlers and the app's own layers see plain bodies.
-/// 2. `plasma.authz.Authorize`: authenticates once and answers `401` or `403` from the head.
-///    Anything the app provides, such as `plasma.cache.OutputCache`, sees only authorized
+/// 1. `garlic.compress.RequestDecompression`: handlers and the app's own layers see plain bodies.
+/// 2. `garlic.authz.Authorize`: authenticates once and answers `401` or `403` from the head.
+///    Anything the app provides, such as `garlic.cache.OutputCache`, sees only authorized
 ///    requests with their caller.
-/// 3. `plasma.cache.ResponseCache`, then `plasma.cache.ConditionalRequests` outside it, so a `304`
+/// 3. `garlic.cache.ResponseCache`, then `garlic.cache.ConditionalRequests` outside it, so a `304`
 ///    keeps the `Cache-Control` it added.
-/// 4. `plasma.openapi.Serve` and `ServeAll`, outside authorization, so the documents are public.
-/// 5. `plasma.compress.ResponseCompression`, outside the caches and the document, so they keep
+/// 4. `garlic.openapi.Serve` and `ServeAll`, outside authorization, so the documents are public.
+/// 5. `garlic.compress.ResponseCompression`, outside the caches and the document, so they keep
 ///    plain bodies and send them compressed.
-/// 6. `plasma.harden.RequestTimeouts`, `plasma.harden.RateLimit` and `plasma.harden.CorsPolicies`.
-/// 7. `plasma.harden.HttpsRedirection`.
-/// 8. `plasma.health.Health`, outside the redirect, authentication and rate limits, so a probe
+/// 6. `garlic.harden.RequestTimeouts`, `garlic.harden.RateLimit` and `garlic.harden.CorsPolicies`.
+/// 7. `garlic.harden.HttpsRedirection`.
+/// 8. `garlic.health.Health`, outside the redirect, authentication and rate limits, so a probe
 ///    needs no token and isn't counted, but inside the host check.
-/// 9. `plasma.harden.AllowedHosts`, then `plasma.harden.SecurityHeaders` on every answer.
-/// 10. `plasma.observe.RequestMetrics`, then `plasma.observe.RequestLog`, outside every layer
+/// 9. `garlic.harden.AllowedHosts`, then `garlic.harden.SecurityHeaders` on every answer.
+/// 10. `garlic.observe.RequestMetrics`, then `garlic.observe.RequestLog`, outside every layer
 ///     that refuses requests, so refusals are measured and logged too.
 ///
-/// `plasma.observe.ServeMetrics` isn't among them: it answers anyone, so an app serves its
-/// metrics itself, such as from an admin-only endpoint with `plasma.observe.metrics_response()`.
+/// `garlic.observe.ServeMetrics` isn't among them: it answers anyone, so an app serves its
+/// metrics itself, such as from an admin-only endpoint with `garlic.observe.metrics_response()`.
 ///
 /// A configuration a layer refuses, such as a rule naming an unknown operation, fails as a
 /// `std.sys.IoError` whose message starts with `configuration:`, so a shard has one failure type.
 /// Layers check their options before the shard accepts a connection, so under
-/// `plasma.host.serve_parallel` every shard stops at once and the server reports it once.
-pub fn serve_api_on(listener: std.os.Fd, api: ApiOptions) needs { http.Exchange, http.SseHub, http.Ticker, plasma.authz.Caller, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.health.HealthChecks, plasma.observe.HttpMetrics, plasma.observe.RequestContext, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// `garlic.host.serve_parallel` every shard stops at once and the server reports it once.
+pub fn serve_api_on(listener: std.os.Fd, api: ApiOptions) needs { http.Exchange, http.SseHub, http.Ticker, garlic.authz.Caller, garlic.auth.Authenticator, garlic.harden.ClientInfo, garlic.harden.RateLimitStore, garlic.health.HealthChecks, garlic.observe.HttpMetrics, garlic.observe.RequestContext, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     try {
         provide {
-            plasma.compress.RequestDecompression(api.decompression),
-            plasma.authz.Authorize(api.contract, api.authorization),
-            plasma.cache.ResponseCache(api.contract, api.response_cache),
-            plasma.cache.ConditionalRequests(api.conditional),
-            plasma.openapi.Serve(api.openapi, api.openapi_options),
-            plasma.openapi.ServeAll(api.documents),
-            plasma.compress.ResponseCompression(api.compression),
-            plasma.harden.RequestTimeouts(api.contract, api.timeouts),
-            plasma.harden.RateLimit(api.contract, api.rate_limits),
-            plasma.harden.CorsPolicies(api.contract, api.cors),
-            plasma.harden.HttpsRedirection(api.https_redirect),
-            plasma.health.Health(api.health),
-            plasma.harden.AllowedHosts(api.hosts),
-            plasma.harden.SecurityHeaders(api.headers),
-            plasma.observe.RequestMetrics,
-            plasma.observe.RequestLog(api.request_log),
+            garlic.compress.RequestDecompression(api.decompression),
+            garlic.authz.Authorize(api.contract, api.authorization),
+            garlic.cache.ResponseCache(api.contract, api.response_cache),
+            garlic.cache.ConditionalRequests(api.conditional),
+            garlic.openapi.Serve(api.openapi, api.openapi_options),
+            garlic.openapi.ServeAll(api.documents),
+            garlic.compress.ResponseCompression(api.compression),
+            garlic.harden.RequestTimeouts(api.contract, api.timeouts),
+            garlic.harden.RateLimit(api.contract, api.rate_limits),
+            garlic.harden.CorsPolicies(api.contract, api.cors),
+            garlic.harden.HttpsRedirection(api.https_redirect),
+            garlic.health.Health(api.health),
+            garlic.harden.AllowedHosts(api.hosts),
+            garlic.harden.SecurityHeaders(api.headers),
+            garlic.observe.RequestMetrics,
+            garlic.observe.RequestLog(api.request_log),
         } {
-            plasma.host.serve_on(listener, api.serve)?
+            garlic.host.serve_on(listener, api.serve)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        plasma.authz.ConfigError { message } => fail configuration(message),
-        plasma.harden.ConfigError { message } => fail configuration(message),
-        plasma.cache.ConfigError { message } => fail configuration(message),
+        garlic.authz.ConfigError { message } => fail configuration(message),
+        garlic.harden.ConfigError { message } => fail configuration(message),
+        garlic.cache.ConfigError { message } => fail configuration(message),
     }
 }
 

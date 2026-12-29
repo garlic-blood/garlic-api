@@ -1,5 +1,5 @@
-/// The authenticated caller, shared by every plasma package and by the MCP SDK.
-namespace plasma.core
+/// The authenticated caller, shared by every Garlic package and by the MCP SDK.
+namespace garlic.core
 
 /// The authenticated caller.
 ///

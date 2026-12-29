@@ -3,7 +3,7 @@
 /// with nothing else provided is local only. [[DistributedCache.Memory]] keeps the store in this
 /// process, for tests and single-process deployments (.NET's `MemoryDistributedCache`), and
 /// [[DistributedCache.Redis]] keeps it in Redis.
-namespace plasma.cache
+namespace garlic.cache
 
 /// A shared store of bytes by key, each with a time to live. A store that fails answers as if
 /// the key were missing, so a cache outage slows requests instead of failing them.

@@ -1,14 +1,14 @@
-/// `@derive(plasma.validation.Validate)`: validation rules written once, as field attributes,
+/// `@derive(garlic.validation.Validate)`: validation rules written once, as field attributes,
 /// that both check requests and describe them as JSON Schema, after Effect's `Schema` and .NET's
 /// DataAnnotations:
 ///
-///     @derive(std.Json, plasma.validation.Validate)
+///     @derive(std.Json, garlic.validation.Validate)
 ///     pub struct NewTodo {
-///         @plasma.validation.Validate(required: true, max_length: 100)
+///         @garlic.validation.Validate(required: true, max_length: 100)
 ///         pub title: str = "",
-///         @plasma.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
+///         @garlic.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
 ///         pub tags: Vec<str> = [],
-///         @plasma.validation.Validate(url: true)
+///         @garlic.validation.Validate(url: true)
 ///         pub link: str = "",
 ///     }
 ///
@@ -22,9 +22,9 @@
 /// directly, in an `Option` or in a `Vec`, is validated too, as .NET 10 validates nested objects:
 /// its violations are recorded under paths such as `address.city` and `lines[2].sku`. A field
 /// whose type doesn't implement it isn't checked.
-namespace plasma.validation
+namespace garlic.validation
 
-/// The keys `@plasma.validation.Validate(...)` takes on a field.
+/// The keys `@garlic.validation.Validate(...)` takes on a field.
 pub struct ValidateAttrs {
     /// .NET `[Required]`: text that isn't blank, or an `Option` that is `Some`.
     pub required: bool = false,
@@ -62,10 +62,10 @@ pub fn derive_validate(s: std.meta.Schema) -> std.meta.DerivePlan {
 priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Struct { fields, .. } = info.shape else {
-        fail refuse("", "derive plasma.validation.Validate on a struct; on a service, derive plasma.validation.Validated")
+        fail refuse("", "derive garlic.validation.Validate on a struct; on a service, derive garlic.validation.Validated")
     }
     let schema: str = object_schema(s, fields, info.doc)?
-    let check: std.meta.Def = std.meta.declared_use(s, "plasma.validation.internal.check")?
+    let check: std.meta.Def = std.meta.declared_use(s, "garlic.validation.internal.check")?
     let b: std.meta.Builder = std.meta.builder(s)
     let self_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
     let target_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
@@ -85,7 +85,7 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: [std.meta.ImplFn { name: "validate", overflow: .Default, body }] },
         std.meta.Item.Fn { name: "${info.name}.json_schema", params: [], return_type: str_ty, needs: [], overflow: .Default, body: schema_body },
-        std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "plasma.validation.Validated")?, self_type: target_ty, fns: [] },
+        std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "garlic.validation.Validated")?, self_type: target_ty, fns: [] },
     ]
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
 }
@@ -95,7 +95,7 @@ pub fn derive_validated(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
         let std.meta.DefShape.Service { ops, .. } = info.shape else {
-            fail refuse("", "derive plasma.validation.Validated on a service that also derives http.Api; on a struct, derive plasma.validation.Validate")
+            fail refuse("", "derive garlic.validation.Validated on a service that also derives http.Api; on a struct, derive garlic.validation.Validate")
         }
         validated_layer(s, info.name, ops)?
     } catch {
@@ -108,9 +108,9 @@ pub fn derive_validated(s: std.meta.Schema) -> std.meta.DerivePlan {
 /// operation with such a parameter must be able to fail with `http.Answered`, which carries the
 /// `400`.
 priv fn validated_layer(s: std.meta.Schema, name: str, ops: Vec<std.meta.OpSig>) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let validate: std.meta.Def = std.meta.declared_use(s, "plasma.validation.validate")?
+    let validate: std.meta.Def = std.meta.declared_use(s, "garlic.validation.validate")?
     let answered: std.meta.Def = std.meta.declared_use(s, "http.Answered")?
-    let messages: std.meta.Def = std.meta.declared_use(s, "plasma.validation.Messages")?
+    let messages: std.meta.Def = std.meta.declared_use(s, "garlic.validation.Messages")?
     let b: std.meta.Builder = std.meta.builder(s)
     let fns: Vec<std.meta.ImplFn> = []
     for op in ops {
@@ -161,7 +161,7 @@ priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std
         if f.private { continue }
         if secret_of(s, f.ty) is .Some((optional, inner)) {
             let (schema, must): (str, bool) = field_schema(s, f)?
-            let callee: std.meta.Def = std.meta.declared_use(s, if optional { "plasma.validation.internal.check_text_option" } else { "plasma.validation.internal.check_text" })?
+            let callee: std.meta.Def = std.meta.declared_use(s, if optional { "garlic.validation.internal.check_text_option" } else { "garlic.validation.internal.check_text" })?
             let name: std.meta.Expr = std.meta.str_lit(mut b, f.name)
             let field: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Field { field: f.name.clone(), base: value })
             let rules: std.meta.Expr = std.meta.str_lit(mut b, schema)
@@ -176,12 +176,12 @@ priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std
             continue
         }
         let (helper, inner): (str, std.meta.Ty) = if std.meta.has_impl(s, f.ty) {
-            ("plasma.validation.Errors.nested", f.ty)
+            ("garlic.validation.Errors.nested", f.ty)
         } else {
             match wrapped(s, f.ty) {
                 .Some((wrapper, arg)) => {
                     if !std.meta.has_impl(s, arg) { continue }
-                    (if wrapper == "std.Option" { "plasma.validation.Errors.nested_option" } else { "plasma.validation.Errors.each" }, arg)
+                    (if wrapper == "std.Option" { "garlic.validation.Errors.nested_option" } else { "garlic.validation.Errors.each" }, arg)
                 },
                 .None => continue,
             }
@@ -204,11 +204,11 @@ priv fn with_nested(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std
     std.meta.push_expr(mut b, std.meta.ExprNode.Block { stmts, has_tail: true, tail })
 }
 
-/// Whether `t` is a `plasma.config.Secret`, or an `Option` of one, with the secret's type.
+/// Whether `t` is a `garlic.config.Secret`, or an `Option` of one, with the secret's type.
 priv fn secret_of(s: std.meta.Schema, t: std.meta.Ty) -> Option<(bool, std.meta.Ty)> {
     let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
     let path: str = std.meta.def_info(s, def).path
-    if path == "plasma.config.Secret" { return .Some((false, t)) }
+    if path == "garlic.config.Secret" { return .Some((false, t)) }
     if path == "std.Option" && args.len() == 1 && secret_of(s, args[0]) is .Some((false, inner)) { return .Some((true, inner)) }
     .None
 }
@@ -329,7 +329,7 @@ priv fn option_arg(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Ty> {
 }
 
 /// The plain schema of `t` and its kind. Types of the app's own are `$ref`s into
-/// `#/components/schemas`, where `plasma.openapi` puts them.
+/// `#/components/schemas`, where `garlic.openapi` puts them.
 priv fn base_of(s: std.meta.Schema, t: std.meta.Ty) -> (str, Kind) {
     match std.meta.ty_node(s, t) {
         .Bool | .Scalar { kind: .Bool } => ("{\"type\":\"boolean\"}", Kind.Bool),
@@ -344,7 +344,7 @@ priv fn base_of(s: std.meta.Schema, t: std.meta.Ty) -> (str, Kind) {
             if i.path == "std.Vec" && args.len() == 1 { return ("{\"type\":\"array\",\"items\":${base_of(s, args[0]).0}}", Kind.List) }
             if i.path == "std.Option" && args.len() == 1 { return ("{\"anyOf\":[${base_of(s, args[0]).0},{\"type\":\"null\"}]}", Kind.Other) }
             // A setting's secret is text in its JSON form, so text rules check it.
-            if i.path == "plasma.config.Secret" { return ("{\"type\":\"string\",\"writeOnly\":true}", Kind.Text) }
+            if i.path == "garlic.config.Secret" { return ("{\"type\":\"string\",\"writeOnly\":true}", Kind.Text) }
             if i.path.starts_with("std.") || i.path.starts_with("http.") || !args.is_empty() { return ("{}", Kind.Other) }
             ("{\"$$ref\":${q("#/components/schemas/${i.name}")}}", Kind.Other)
         },
@@ -358,7 +358,7 @@ priv fn q(text: str) -> str { std.json.encode(text) }
 
 /// Checks `value` against `schema`, the text `@derive(Validate)` emitted, recording what it
 /// breaks in `errors`. Referenced by derived [[Validate]] impls.
-pub fn plasma.validation.internal.check<T: std.Json>(value: T, schema: str, mut errors: Errors) {
+pub fn garlic.validation.internal.check<T: std.Json>(value: T, schema: str, mut errors: Errors) {
     let rules: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(schema)
     let encoded: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(std.json.encode(value))
     let .Ok(r) = rules else { return }
@@ -432,9 +432,9 @@ priv fn check_str(mut e: Errors, path: str, text: str, r: std.json.Value) {
 }
 
 /// Checks the text of a field whose JSON form doesn't show it, such as a
-/// `plasma.config.Secret`, against `schema`, the field's rules. Referenced by derived
+/// `garlic.config.Secret`, against `schema`, the field's rules. Referenced by derived
 /// [[Validate]] impls.
-pub fn plasma.validation.internal.check_text<T: Text>(mut errors: Errors, field: str, value: T, schema: str, required: bool) {
+pub fn garlic.validation.internal.check_text<T: Text>(mut errors: Errors, field: str, value: T, schema: str, required: bool) {
     let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(schema)
     let .Ok(s) = parsed else { return }
     let r: std.json.Value = s.clone()
@@ -448,9 +448,9 @@ pub fn plasma.validation.internal.check_text<T: Text>(mut errors: Errors, field:
 }
 
 /// [[check_text]] for an `Option` field: nothing to check when it is `None`.
-pub fn plasma.validation.internal.check_text_option<T: Text>(mut errors: Errors, field: str, value: Option<T>, schema: str, required: bool) {
+pub fn garlic.validation.internal.check_text_option<T: Text>(mut errors: Errors, field: str, value: Option<T>, schema: str, required: bool) {
     match value {
-        .Some(v) => plasma.validation.internal.check_text<T>(mut errors, field, v, schema, required),
+        .Some(v) => garlic.validation.internal.check_text<T>(mut errors, field, v, schema, required),
         .None => if required { errors.add(field, .Required) },
     }
 }

@@ -1,4 +1,4 @@
-namespace plasma.validation
+namespace garlic.validation
 
 priv struct VAddress {
     street: str,

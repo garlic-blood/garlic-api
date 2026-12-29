@@ -1,9 +1,9 @@
 /// The error results .NET's `TypedResults` and Effect's `HttpApiError` predefine, for handler
-/// `fails` rows: `-> Todo fails { plasma.results.NotFound }` is .NET's `Results<Ok<Todo>, NotFound>`.
+/// `fails` rows: `-> Todo fails { garlic.results.NotFound }` is .NET's `Results<Ok<Todo>, NotFound>`.
 /// Each answers an RFC 9457 problem with its status and no other detail.
-namespace plasma.results
+namespace garlic.results
 
-/// `400 Bad Request`. Prefer `plasma.validation.validate` when a field is wrong, which says which one.
+/// `400 Bad Request`. Prefer `garlic.validation.validate` when a field is wrong, which says which one.
 @derive(Copy, Eq, Show)
 pub struct BadRequest {}
 

@@ -24,11 +24,11 @@ priv fn problem_type(res: http.TestRes) -> str {
 test "public endpoints answer anonymous callers, everything else needs a token" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let health = srv.get("/api/health")
@@ -53,7 +53,7 @@ test "public endpoints answer anonymous callers, everything else needs a token" 
 
 // Review a change to this text like a change to the policies: it is what Authorize enforces.
 test "the authorization plan" {
-    plasma.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/metrics admin (roles: admin; schemes: Bearer)
+    garlic.authz.assert_plan(Todos.Http.contract(), authorization(), "GET     /api/admin/metrics admin (roles: admin; schemes: Bearer)
 GET     /api/admin/stats   admin (roles: admin; schemes: Bearer)
 GET     /api/health        anonymous
 GET     /api/todos         authenticated
@@ -68,10 +68,10 @@ GET     /api/v2/todos      authenticated
 test "tokens that are forged, expired, or minted for another API are refused" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let now: i64 = now_secs()
@@ -103,10 +103,10 @@ test "tokens that are forged, expired, or minted for another API are refused" {
 test "policies give 403 to callers missing a scope or role" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let reader: str = token("ada", [], ["todos:read"])?
@@ -131,10 +131,10 @@ test "policies give 403 to callers missing a scope or role" {
 test "invalid bodies get a 400 validation problem listing every field" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let writer: str = token("ada", [], ["todos:write"])?
@@ -142,7 +142,7 @@ test "invalid bodies get a 400 validation problem listing every field" {
             .body_json("{\"title\":\"   \",\"tags\":[\"ok\",\"\",\"this-tag-is-far-too-long\"],\"link\":\"javascript:alert(1)\"}"))
         assert bad.status == 400
         assert bad.content_type() == .Some("application/problem+json")
-        assert problem_type(bad) == plasma.validation.VALIDATION_PROBLEM_TYPE
+        assert problem_type(bad) == garlic.validation.VALIDATION_PROBLEM_TYPE
         let text: str = bad.body_text()?
         assert text.contains("\"errors\":{\"title\":[\"The title field is required.\"],\"tags[1]\":[\"The tags[1] field is required.\"],\"tags[2]\":[\"The field tags[2] must be a string with a minimum length of 1 and a maximum length of 20.\"],\"link\":[\"The link field is not a valid fully-qualified http or https URL.\"]}")
 
@@ -157,10 +157,10 @@ test "invalid bodies get a 400 validation problem listing every field" {
 test "typed results: 201 with Location, then 200, 404 and 204" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let ada: str = token("ada", [], ["todos:write"])?
@@ -190,10 +190,10 @@ test "typed results: 201 with Location, then 200, 404 and 204" {
 test "tokens without a subject are refused rather than sharing one owner" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let iss: str = std.json.encode(ISSUER)
@@ -211,14 +211,14 @@ test "tokens without a subject are refused rather than sharing one owner" {
 
 test "tokens and API keys reach one API, don't share to-dos, and only tokens administer it" {
     let jwt_key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let keys: plasma.auth.ApiKeyOptions = plasma.auth.ApiKeyOptions {
-        keys: [plasma.auth.ApiKey { key: "k-ada-0123456789", principal: plasma.core.Principal { subject: "ada", scheme: "", roles: ["admin"], scopes: ["todos:write"] } }],
+    let keys: garlic.auth.ApiKeyOptions = garlic.auth.ApiKeyOptions {
+        keys: [garlic.auth.ApiKey { key: "k-ada-0123456789", principal: garlic.core.Principal { subject: "ada", scheme: "", roles: ["admin"], scopes: ["todos:write"] } }],
     }
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()), plasma.auth.Authenticator.AlsoApiKeys(keys),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move jwt_key, bearer_options()), garlic.auth.Authenticator.AlsoApiKeys(keys),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let ada: str = token("ada", ["admin"], ["todos:write"])?
@@ -243,11 +243,11 @@ test "tokens and API keys reach one API, don't share to-dos, and only tokens adm
 test "every answer carries security headers, and CORS covers refusals" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.harden.CorsPolicies(Todos.Http.contract(), cors_policies()), garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         for res in [srv.get("/api/health"), srv.get("/api/todos"), srv.get("/api/nope")] {
@@ -283,11 +283,11 @@ test "every answer carries security headers, and CORS covers refusals" {
 test "the OpenAPI document is public and shows what each route requires" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.openapi.Serve(openapi("1", .V3_2)?, plasma.openapi.ServeOptions {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.openapi.Serve(openapi("1", .V3_2)?, garlic.openapi.ServeOptions {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let res = srv.get("/openapi/v1.json")
@@ -332,19 +332,19 @@ priv fn proxied(move req: http.TestReq, client: str) -> http.TestReq {
 
 test "the served stack: hosts, per-client and per-caller rate limits behind the local proxy" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
-        plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
-        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
-        plasma.harden.AllowedHosts(allowed_hosts()),
-        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
+        garlic.harden.RateLimit(Todos.Http.contract(), rate_limits()),
+        garlic.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
+        garlic.harden.AllowedHosts(allowed_hosts()),
+        garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.call(proxied(http.TestReq.get("/api/health"), "198.51.100.9")).body_text()? == "ok"
@@ -378,21 +378,21 @@ test "the served stack: hosts, per-client and per-caller rate limits behind the 
 
 test "with --https-redirect, requests the proxy got over plain http are sent to https" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
-    let redirect: plasma.harden.HttpsRedirectOptions = plasma.harden.HttpsRedirectOptions { enabled: true }
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
+    let redirect: garlic.harden.HttpsRedirectOptions = garlic.harden.HttpsRedirectOptions { enabled: true }
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
-        plasma.harden.RateLimit(Todos.Http.contract(), rate_limits()),
-        plasma.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
-        plasma.harden.HttpsRedirection(redirect),
-        plasma.harden.AllowedHosts(allowed_hosts()),
-        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.harden.RequestTimeouts(Todos.Http.contract(), timeouts()),
+        garlic.harden.RateLimit(Todos.Http.contract(), rate_limits()),
+        garlic.harden.CorsPolicies(Todos.Http.contract(), cors_policies()),
+        garlic.harden.HttpsRedirection(redirect),
+        garlic.harden.AllowedHosts(allowed_hosts()),
+        garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let plain = srv.call(proxied(http.TestReq.get("/api/todos?done=false"), "198.51.100.9").header("X-Forwarded-Proto", "http"))
@@ -451,10 +451,10 @@ test "the store refuses new to-dos at its limits and keeps the old ones" {
 test "creating past the limit answers 409 and lists nothing new" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
     } {
         let ada: str = token("ada", [], ["todos:write"])?
         let owner: str = r#"["Bearer","https://login.example.com","ada"]"#
@@ -472,14 +472,14 @@ test "creating past the limit answers 409 and lists nothing new" {
 test "each caller's list is cached until they write, and a current copy gets 304" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()), plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}), plasma.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
-        plasma.cache.OutputCache(Todos.Http.contract(), output_cache()),
-        plasma.authz.Authorize(Todos.Http.contract(), authorization()),
-        plasma.cache.ResponseCache(Todos.Http.contract(), response_caching()),
-        plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
-        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()), garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}), garlic.authz.Caller.Slot, TodosApp, http.Exchange.FromApp,
+        garlic.cache.OutputCache(Todos.Http.contract(), output_cache()),
+        garlic.authz.Authorize(Todos.Http.contract(), authorization()),
+        garlic.cache.ResponseCache(Todos.Http.contract(), response_caching()),
+        garlic.cache.ConditionalRequests(garlic.cache.ConditionalOptions {}),
+        garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         let ada: str = token("ada", [], ["todos:write"])?
@@ -526,37 +526,37 @@ priv fn log_lines(buf: log.Ring.Buffer) -> Vec<str> {
 // The same layers, in the same order, as `serve_shard`, with the log kept in memory.
 test "the served stack: request logs and metrics, health probes, compression and readable CORS headers" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     let contract: http.ApiContract = Todos.Http.contract()
     let buf: log.Ring.Buffer = log.Ring.Buffer.new(1024)
     defer buf.close()
     let registry: metrics.Registry = metrics.Registry.new()
     defer registry.close()
     provide {
-        std.sys.Clock.Fixed, TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        std.Log.Null, log.Ring(buf), plasma.observe.TaggedLog,
-        plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
-        plasma.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
-        plasma.compress.RequestDecompression(decompression()),
-        plasma.cache.OutputCache(contract, output_cache()),
-        plasma.authz.Authorize(contract, authorization()),
-        plasma.cache.ResponseCache(contract, response_caching()),
-        plasma.cache.ConditionalRequests(plasma.cache.ConditionalOptions {}),
-        plasma.openapi.Serve(openapi("1", .V3_2)?, plasma.openapi.ServeOptions {}),
-        plasma.compress.ResponseCompression(compression()),
-        plasma.harden.RequestTimeouts(contract, timeouts()),
-        plasma.harden.RateLimit(contract, rate_limits()),
-        plasma.harden.CorsPolicies(contract, cors_policies()),
-        plasma.harden.HttpsRedirection(plasma.harden.HttpsRedirectOptions { enabled: true }),
-        plasma.health.Health(plasma.health.HealthOptions {}),
-        plasma.harden.AllowedHosts(allowed_hosts()),
-        plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
-        plasma.observe.RequestMetrics,
-        plasma.observe.RequestLog(request_log()),
+        std.sys.Clock.Fixed, TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        std.Log.Null, log.Ring(buf), garlic.observe.TaggedLog,
+        garlic.observe.HttpMetrics.Registry(move registry.share(), garlic.observe.HttpMetricsOptions {}),
+        garlic.authz.Caller.Slot, TodoChecks, TodosApp, http.Exchange.FromApp,
+        garlic.compress.RequestDecompression(decompression()),
+        garlic.cache.OutputCache(contract, output_cache()),
+        garlic.authz.Authorize(contract, authorization()),
+        garlic.cache.ResponseCache(contract, response_caching()),
+        garlic.cache.ConditionalRequests(garlic.cache.ConditionalOptions {}),
+        garlic.openapi.Serve(openapi("1", .V3_2)?, garlic.openapi.ServeOptions {}),
+        garlic.compress.ResponseCompression(compression()),
+        garlic.harden.RequestTimeouts(contract, timeouts()),
+        garlic.harden.RateLimit(contract, rate_limits()),
+        garlic.harden.CorsPolicies(contract, cors_policies()),
+        garlic.harden.HttpsRedirection(garlic.harden.HttpsRedirectOptions { enabled: true }),
+        garlic.health.Health(garlic.health.HealthOptions {}),
+        garlic.harden.AllowedHosts(allowed_hosts()),
+        garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
+        garlic.observe.RequestMetrics,
+        garlic.observe.RequestLog(request_log()),
     } {
         let srv: http.TestServer = http.TestServer.new()?
         // A probe from this host needs no token and isn't redirected, but must name the host.

@@ -1,7 +1,7 @@
 /// OAuth 2.0 protected resource metadata (RFC 9728) and bearer challenges (RFC 6750): how an
 /// API or the MCP endpoint tells a client which authorization server issues its tokens. The MCP
 /// authorization spec requires both; a REST API can publish them too.
-namespace plasma.auth
+namespace garlic.auth
 
 /// A protected resource: an API or MCP endpoint that takes bearer tokens.
 ///
@@ -80,8 +80,8 @@ pub fn metadata_response(pr: ProtectedResource) -> http.Response needs { Authent
 /// `WWW-Authenticate` challenge points the client at the metadata. A `401` also challenges for
 /// each accepted scheme that doesn't take bearer tokens, such as an API key. Why a credential
 /// failed is never sent.
-pub fn authenticate_resource(req: http.Request, pr: ProtectedResource) -> Result<plasma.core.Principal, http.Response> needs { Authenticator } {
-    let caller: plasma.core.Principal = match accepted_result(Authenticator.authenticate(req), pr.schemes) {
+pub fn authenticate_resource(req: http.Request, pr: ProtectedResource) -> Result<garlic.core.Principal, http.Response> needs { Authenticator } {
+    let caller: garlic.core.Principal = match accepted_result(Authenticator.authenticate(req), pr.schemes) {
         .Success(p) => p,
         .NoResult => {
             let description: str = if req.header("Authorization").is_none() { "Missing Authorization header" } else { "Invalid Authorization header format, expected 'Bearer TOKEN'" }

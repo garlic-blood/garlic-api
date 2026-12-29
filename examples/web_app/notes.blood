@@ -11,9 +11,9 @@ pub struct Note {
 }
 
 /// The form on the home page. The rules check every post, the way .NET checks a page model.
-@derive(std.Json, http.Query, plasma.validation.Validate)
+@derive(std.Json, http.Query, garlic.validation.Validate)
 pub struct NewNote {
-    @plasma.validation.Validate(required: true, max_length: 140)
+    @garlic.validation.Validate(required: true, max_length: 140)
     pub text: str = "",
 }
 
@@ -28,7 +28,7 @@ pub service Site {
     @http.post(path: "/notes", public: true)
     @http.form(input)
     @http.request(req)
-    fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden }
+    fn add(input: NewNote, req: http.Request) -> http.Response fails { garlic.results.Forbidden }
 
     /// The notes as JSON.
     @http.get(path: "/api/notes", public: true)
@@ -65,26 +65,26 @@ pub layer NoteStore.Memory: NoteStore {
 
 /// The handlers. `origin` is this site's own origin, such as `https://notes.example`, which a
 /// form post must come from.
-pub layer SiteLive(origin: str): Site needs { NoteStore, plasma.web.Assets, plasma.validation.Messages } {
+pub layer SiteLive(origin: str): Site needs { NoteStore, garlic.web.Assets, garlic.validation.Messages } {
     fn home() -> http.Response { home_page(NoteStore.all(), "", []) }
 
-    fn add(input: NewNote, req: http.Request) -> http.Response fails { plasma.results.Forbidden } {
-        plasma.web.check_same_origin(req, origin)?
-        let errors: plasma.validation.Errors = plasma.validation.Errors.new()
+    fn add(input: NewNote, req: http.Request) -> http.Response fails { garlic.results.Forbidden } {
+        garlic.web.check_same_origin(req, origin)?
+        let errors: garlic.validation.Errors = garlic.validation.Errors.new()
         NewNote.validate(input, mut errors)
         if !errors.is_empty() {
-            let messages: Vec<str> = [plasma.validation.Messages.message(v.field, v.rule) for v in errors.violations()]
+            let messages: Vec<str> = [garlic.validation.Messages.message(v.field, v.rule) for v in errors.violations()]
             let res: http.Response = home_page(NoteStore.all(), input.text, messages)
             res.status = 400
             return res
         }
         let _ = NoteStore.add(input.text.trim())
-        plasma.web.redirect("/")
+        garlic.web.redirect("/")
     }
 
     fn notes() -> Vec<Note> { NoteStore.all() }
 
-    fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+    fn asset(path: str, req: http.Request) -> http.Response { garlic.web.Assets.respond(path, req) }
 }
 
 /// The home page with `notes`, the form holding `draft`, and `errors` above it.
@@ -141,5 +141,5 @@ pub fn home_page(notes: Vec<Note>, draft: str, errors: Vec<str>) -> http.Respons
             )
         }
     }
-    plasma.web.render(move head, v)
+    garlic.web.render(move head, v)
 }

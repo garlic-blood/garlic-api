@@ -1,10 +1,10 @@
 /// Response hardening as `http.Exchange` middleware: [[Cors]] (.NET's `UseCors`) and
 /// [[SecurityHeaders]] (`UseHsts` plus the headers OWASP recommends for JSON APIs).
-namespace plasma.harden
+namespace garlic.harden
 
 /// `UseCors(config)`: answers preflight requests and adds CORS headers to every answer,
-/// including `401` and `403` from `plasma.authz.Authorize`, so browsers can read them. Grants nothing
-/// until `config.allow_origins` lists an origin. Provide it after `plasma.authz.Authorize`, so preflights
+/// including `401` and `403` from `garlic.authz.Authorize`, so browsers can read them. Grants nothing
+/// until `config.allow_origins` lists an origin. Provide it after `garlic.authz.Authorize`, so preflights
 /// are answered without credentials.
 pub layer Cors(config: http.CorsConfig): http.Exchange needs { http.Exchange } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {

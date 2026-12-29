@@ -1,4 +1,4 @@
-namespace plasma.harden
+namespace garlic.harden
 
 @derive(http.Api)
 @http.Api(prefix: "/v1")
@@ -69,7 +69,7 @@ test "Retry-After counts whole seconds up to the instant a permit returns" {
     }
     let fwd: ForwardedOptions = proxy()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
+        std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
@@ -108,7 +108,7 @@ test "a spoofed X-Forwarded-For from an untrusted address doesn't get a fresh ra
     }
     let fwd: ForwardedOptions = proxy()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
+        std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None,
         Peer.Fixed("203.0.113.7", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
@@ -130,7 +130,7 @@ test "the global policy covers every request, endpoint policies add to it, and e
     }
     let fwd: ForwardedOptions = proxy()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
+        std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
@@ -154,15 +154,15 @@ test "Principal partitions count each caller, and anonymous callers by address" 
         policies: [RateLimitPolicy { name: "callers", permits: 1, window_ms: 60_000, partition: .Principal }],
         global: "callers",
     }
-    let keys: plasma.auth.ApiKeyOptions = plasma.auth.ApiKeyOptions {
+    let keys: garlic.auth.ApiKeyOptions = garlic.auth.ApiKeyOptions {
         keys: [
-            plasma.auth.ApiKey { key: "k-ada-0123456789abcdef", principal: plasma.core.Principal { subject: "ada", scheme: "" } },
-            plasma.auth.ApiKey { key: "k-bo-0123456789abcdefg", principal: plasma.core.Principal { subject: "bo", scheme: "" } },
+            garlic.auth.ApiKey { key: "k-ada-0123456789abcdef", principal: garlic.core.Principal { subject: "ada", scheme: "" } },
+            garlic.auth.ApiKey { key: "k-bo-0123456789abcdefg", principal: garlic.core.Principal { subject: "bo", scheme: "" } },
         ],
     }
     let fwd: ForwardedOptions = proxy()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.ApiKeys(keys),
+        std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.ApiKeys(keys),
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
@@ -186,7 +186,7 @@ test "IPv6 clients count by /64 network" {
     }
     let fwd: ForwardedOptions = proxy()
     provide {
-        std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None,
+        std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
     } {
@@ -212,7 +212,7 @@ test "rate limit options naming what doesn't exist refuse to start" {
     for options in bad {
         let started: Result<str, ConfigError> = try {
             provide {
-                std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct,
+                std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct,
                 LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimitStore.Memory(options), RateLimit(LimitTest.Http.contract(), options),
             } { "started" }
         }
@@ -290,11 +290,11 @@ test "an operation's timeout beats its group's, and a longer group beats a short
 }
 
 /// One request from `client` through a freshly built server stack around the store provided
-/// outside, as each thread of `plasma.host.serve_parallel` builds its own.
+/// outside, as each thread of `garlic.host.serve_parallel` builds its own.
 priv fn through_own_stack(options: RateLimitOptions, client: str) -> str needs { RateLimitStore, std.sim.ClockCtrl, std.sys.Clock } fails { http.RouteConflict, ConfigError } {
     let fwd: ForwardedOptions = proxy()
     provide {
-        plasma.auth.Authenticator.None, Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
+        garlic.auth.Authenticator.None, Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimit(LimitTest.Http.contract(), options),
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -323,7 +323,7 @@ test "RateLimit refuses to start when its store lacks one of its policies" {
     }
     let started: Result<str, ConfigError> = try {
         provide {
-            std.sim.SimClockStore(), std.sim.SimClock, plasma.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct, RateLimitStore.Memory(store),
+            std.sim.SimClockStore(), std.sim.SimClock, garlic.auth.Authenticator.None, Peer.Unknown, ClientInfo.Direct, RateLimitStore.Memory(store),
             LimitTestLive, LimitTest.Http.App, http.Exchange.FromApp, RateLimit(LimitTest.Http.contract(), limits),
         } { "started" }
     }

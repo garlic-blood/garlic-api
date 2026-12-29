@@ -14,7 +14,7 @@
 /// a media type parameter,
 /// answers `400` for one the route doesn't have, and reports the versions in the answer's
 /// headers. [[document]] builds one OpenAPI document per version.
-namespace plasma.versioning
+namespace garlic.versioning
 
 /// One version of an API: its name and the operations it serves.
 @derive(Eq, Show)
@@ -122,7 +122,7 @@ pub fn check(contract: http.ApiContract, options: VersioningOptions) fails { Con
 
 /// The version the current request asked for, for a handler that serves several versions
 /// differently. [[ApiVersioning]] sets it before the handler runs. Provide [[Requested.Slot]]
-/// before the handlers, as `plasma.authz.Caller.Slot`.
+/// before the handlers, as `garlic.authz.Caller.Slot`.
 pub service Requested {
     /// The version, or `""` outside a versioned route.
     fn get() -> str
@@ -156,7 +156,7 @@ pub layer Requested.Fixed(version: str): Requested {
 ///
 /// Requests to routes outside `contract`, such as health probes or the OpenAPI documents, pass
 /// through untouched. Provide it outside the app's handlers and inside
-/// `plasma.authz.Authorize`, with [[Requested.Slot]] before the handlers. Refuses to start with
+/// `garlic.authz.Authorize`, with [[Requested.Slot]] before the handlers. Refuses to start with
 /// options [[check]] refuses.
 pub layer ApiVersioning(contract: http.ApiContract, options: VersioningOptions): http.Exchange needs { http.Exchange, Requested } fails { ConfigError } {
     let _checked: () = check(contract, options)?
@@ -324,27 +324,27 @@ priv fn problem(why: Refusal, detail: str) -> http.Response {
 /// its own: only the version's operations, and only the authorization rules for them, so a rule
 /// for another version's operation doesn't fail the document. `options.info.version` becomes the
 /// version's name, and a deprecated version says so, with its sunset, in the description. Serve
-/// each at its own path, such as `/openapi/v2.json`, with `plasma.openapi.Serve` or
-/// `plasma.stack.ApiOptions.documents`.
-pub fn document(contract: http.ApiContract, version: Version, schemas: Vec<str>, options: plasma.openapi.Options) -> str fails { plasma.openapi.DocumentError } {
+/// each at its own path, such as `/openapi/v2.json`, with `garlic.openapi.Serve` or
+/// `garlic.stack.ApiOptions.documents`.
+pub fn document(contract: http.ApiContract, version: Version, schemas: Vec<str>, options: garlic.openapi.Options) -> str fails { garlic.openapi.DocumentError } {
     let only: http.ApiContract = contract.clone()
     only.endpoints = []
     for e in contract.endpoints {
         if version.has(e.operation) { only.endpoints.push(e.clone()) }
     }
-    let o: plasma.openapi.Options = options.clone()
+    let o: garlic.openapi.Options = options.clone()
     o.info.version = version.name.clone()
     if version.deprecated {
         let note: str = if version.sunset.is_empty() { "This version is deprecated." } else { "This version is deprecated and stops answering after ${version.sunset}." }
         o.info.description = if o.info.description.is_empty() { note } else { "${o.info.description}\n\n$note" }
     }
     if options.authorization is .Some(a) {
-        let kept: plasma.authz.AuthorizationOptions = a.clone()
+        let kept: garlic.authz.AuthorizationOptions = a.clone()
         kept.rules = []
         for r in a.rules {
             if r.operation.is_empty() || version.has(r.operation) { kept.rules.push(r.clone()) }
         }
         o.authorization = .Some(kept)
     }
-    plasma.openapi.document(only, schemas, o)?
+    garlic.openapi.document(only, schemas, o)?
 }

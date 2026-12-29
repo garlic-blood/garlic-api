@@ -1,4 +1,4 @@
-namespace plasma.health
+namespace garlic.health
 
 @derive(http.Api)
 pub service HealthTest {
@@ -10,7 +10,7 @@ priv layer HealthTestLive: HealthTest {
     fn hello() -> str { "hi" }
 }
 
-/// Refuses every request without credentials, as `plasma.authz.Authorize` does.
+/// Refuses every request without credentials, as `garlic.authz.Authorize` does.
 priv layer RequireToken: http.Exchange needs { http.Exchange } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if req.header("Authorization") is .None { return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(401)) }

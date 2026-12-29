@@ -1,4 +1,4 @@
-namespace plasma.openapi
+namespace garlic.openapi
 
 /// A color.
 @derive(Copy, std.Json)
@@ -24,7 +24,7 @@ pub struct Probe {
 @derive(Schemas)
 pub service ProbeApi {
     /// Gets one.
-    fn get(id: u64, q: Option<str>) -> Probe fails { plasma.results.NotFound }
+    fn get(id: u64, q: Option<str>) -> Probe fails { garlic.results.NotFound }
     fn all() -> Vec<Probe>
     fn create(input: Probe) -> http.With<Probe>
     fn remove(id: u64) -> ()

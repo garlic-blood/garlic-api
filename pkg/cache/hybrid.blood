@@ -6,7 +6,7 @@
 /// Handlers use the typed functions [[get_or_create]], [[try_get_or_create]], [[get]] and
 /// [[set]], which store values as JSON, like .NET's default serializer. The service itself
 /// stores bytes, so [[OutputCache]] keeps whole responses in it too.
-namespace plasma.cache
+namespace garlic.cache
 
 /// How long one entry lives and what it is tagged with (.NET's `HybridCacheEntryOptions`).
 @derive(Eq, Show)
@@ -43,7 +43,7 @@ pub struct HybridCacheOptions {
     pub max_expiration_ms: u64 = 86_400_000,
     /// Prepended to every key and tag in the distributed tier, so several apps can share one
     /// store.
-    pub key_prefix: str = "plasma:",
+    pub key_prefix: str = "garlic:",
     /// The most tags whose removals the local tier remembers. Past it, a tag removal removes
     /// every local entry instead.
     pub max_tags: u64 = 10_000,
@@ -69,7 +69,7 @@ pub struct HybridStats {
 }
 
 /// A two-tier cache shared by every server thread. Provide one [[HybridCache.Memory]] for the
-/// whole process, around `plasma.host.serve_parallel`, like `plasma.harden.RateLimitStore`.
+/// whole process, around `garlic.host.serve_parallel`, like `garlic.harden.RateLimitStore`.
 pub shareable service HybridCache {
     /// The bytes stored for `key`, or else the ones `make` returns, which it then stores under
     /// `options`. Callers asking for the same missing key at once, on any thread, wait for one

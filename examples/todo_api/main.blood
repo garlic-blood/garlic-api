@@ -17,21 +17,21 @@
 namespace todo_api
 
 /// The to-do API's settings, read by [[load_settings]].
-@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+@derive(std.Json, std.JsonSchema, garlic.validation.Validate)
 pub struct Settings {
     /// The port to listen on, also given as `serve PORT`.
     pub port: u16 = 8080,
     /// The HS256 key that signs and checks bearer tokens, at least 32 random bytes.
-    @plasma.validation.Validate(min_length: 32)
-    pub jwt_secret: plasma.config.Secret,
+    @garlic.validation.Validate(min_length: 32)
+    pub jwt_secret: garlic.config.Secret,
     /// A key automation may send in `X-API-Key`, at least 32 random bytes.
-    @plasma.validation.Validate(min_length: 32)
-    pub key: Option<plasma.config.Secret> = .None,
+    @garlic.validation.Validate(min_length: 32)
+    pub key: Option<garlic.config.Secret> = .None,
     /// The proxies allowed to say who the client is, replacing [[forwarding]]'s.
-    @plasma.validation.Validate(items_required: true)
+    @garlic.validation.Validate(items_required: true)
     pub trusted_proxies: Option<Vec<str>> = .None,
     /// What the deployment changes in [[api_options]], such as `api.hosts`.
-    pub api: plasma.stack.ApiSettings = plasma.stack.ApiSettings {},
+    pub api: garlic.stack.ApiSettings = garlic.stack.ApiSettings {},
 }
 
 /// The settings file, read when it exists.
@@ -47,10 +47,10 @@ pub fn load_settings(args: Vec<str>) -> Settings needs { std.sys.Env, std.sys.Fs
         if args[i] == "--https-redirect" { flags.push("--api.https_redirect=true") } else if i == 1 && args[0] == "serve" && !args[i].starts_with("--") { flags.push("--port=${args[i]}") } else { flags.push(args[i].clone()) }
     }
     provide {
-        plasma.validation.Messages.English,
-        plasma.config.ConfigProvider.From([.Values { snapshot: file }, .Env { prefix: "TODO_API_" }, .Args { args: flags }]),
+        garlic.validation.Messages.English,
+        garlic.config.ConfigProvider.From([.Values { snapshot: file }, .Env { prefix: "TODO_API_" }, .Args { args: flags }]),
     } {
-        plasma.config.load_valid<Settings>("")?
+        garlic.config.load_valid<Settings>("")?
     }
 }
 
@@ -72,31 +72,31 @@ pub fn cors() -> http.CorsConfig {
 
 /// [[cors]] on every endpoint, with the headers pages may read: `Retry-After` on a `429`,
 /// `Location` on a created to-do and `ETag` for revalidation.
-pub fn cors_policies() -> plasma.harden.CorsOptions {
-    plasma.harden.CorsOptions {
-        policies: [plasma.harden.CorsPolicy { name: "browser", config: cors(), expose_headers: ["Retry-After", "Location", "ETag"] }],
+pub fn cors_policies() -> garlic.harden.CorsOptions {
+    garlic.harden.CorsOptions {
+        policies: [garlic.harden.CorsPolicy { name: "browser", config: cors(), expose_headers: ["Retry-After", "Location", "ETag"] }],
         default: "browser",
     }
 }
 
 /// What the request log records: one line per request, with the client's `User-Agent`. Nothing
 /// collects traces from stderr, so there are no spans.
-pub fn request_log() -> plasma.observe.RequestLogOptions {
-    plasma.observe.RequestLogOptions { request_headers: ["User-Agent"], spans: false }
+pub fn request_log() -> garlic.observe.RequestLogOptions {
+    garlic.observe.RequestLogOptions { request_headers: ["User-Agent"], spans: false }
 }
 
 /// Responses over 1 KiB, such as long lists and the OpenAPI document, go out gzipped to
 /// clients that accept it. No answer mixes a secret with text a client chose, so BREACH
 /// doesn't apply.
-pub fn compression() -> plasma.compress.CompressionOptions { plasma.compress.CompressionOptions {} }
+pub fn compression() -> garlic.compress.CompressionOptions { garlic.compress.CompressionOptions {} }
 
 /// Compressed request bodies may grow to 1 MiB, the most `http` takes uncompressed.
-pub fn decompression() -> plasma.compress.DecompressionOptions { plasma.compress.DecompressionOptions { max_bytes: 1_048_576 } }
+pub fn decompression() -> garlic.compress.DecompressionOptions { garlic.compress.DecompressionOptions { max_bytes: 1_048_576 } }
 
 /// How bearer tokens are validated. This API's tokens are typed `at+jwt`, so it turns on the
 /// check that refuses ID tokens.
-pub fn bearer_options() -> plasma.auth.JwtBearerOptions {
-    plasma.auth.JwtBearerOptions { issuer: ISSUER, audience: AUDIENCE, token_type: .Some("at+jwt") }
+pub fn bearer_options() -> garlic.auth.JwtBearerOptions {
+    garlic.auth.JwtBearerOptions { issuer: ISSUER, audience: AUDIENCE, token_type: .Some("at+jwt") }
 }
 
 /// A token for `subject` with `roles` and `scopes`, valid for an hour from `now`.
@@ -156,14 +156,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         return 2
     }
     let api_key: str = if settings.key is .Some(k) { k.expose() } else { "" }
-    let proxies: plasma.harden.ForwardedOptions = forwarding()
+    let proxies: garlic.harden.ForwardedOptions = forwarding()
     if settings.trusted_proxies is .Some(list) { proxies.trusted_proxies = list.clone() }
     let port: u16 = settings.port
     let served: Result<(), str> = try {
-        let api: plasma.stack.ApiOptions = settings.api.apply(api_options(openapi("1", .V3_2)?, false), "api")?
+        let api: garlic.stack.ApiOptions = settings.api.apply(api_options(openapi("1", .V3_2)?, false), "api")?
         // One document per API version: version 1 at the usual path, version 2 next to it.
         api.documents = [("/openapi/v2.json", openapi("2", .V3_2)?)]
-        plasma.versioning.check(api.contract, versions())?
+        garlic.versioning.check(api.contract, versions())?
         let https_redirect: bool = api.https_redirect.enabled
         let registry: metrics.Registry = metrics.Registry.new()
         defer registry.close()
@@ -172,24 +172,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         // reuses the same cached answers and records into the same histogram. Each thread
         // builds its own request pipeline around them.
         provide {
-            std.tasks.PoolTasks, TodoStore.Memory, plasma.validation.Messages.English, plasma.auth.Authenticator.JwtBearer(move key, bearer_options()), plasma.auth.Authenticator.AlsoApiKeys(api_keys(api_key)),
-            plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxies), plasma.harden.RateLimitStore.Memory(api.rate_limits),
-            plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-            plasma.observe.HttpMetrics.Registry(move registry.share(), plasma.observe.HttpMetricsOptions {}),
-            plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
+            std.tasks.PoolTasks, TodoStore.Memory, garlic.validation.Messages.English, garlic.auth.Authenticator.JwtBearer(move key, bearer_options()), garlic.auth.Authenticator.AlsoApiKeys(api_keys(api_key)),
+            garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxies), garlic.harden.RateLimitStore.Memory(api.rate_limits),
+            garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+            garlic.observe.HttpMetrics.Registry(move registry.share(), garlic.observe.HttpMetricsOptions {}),
+            garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
         } {
             std.sys.Stdio.eprintln("todo_api: serving http://127.0.0.1:$port/api, described at /openapi/v1.json and /openapi/v2.json, probed at /health/live and /health/ready, measured at /api/admin/metrics for admins")
             if https_redirect { std.sys.Stdio.eprintln("todo_api: redirecting requests the proxy didn't receive over https") }
-            plasma.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, api) }?
+            garlic.host.serve_parallel(port, std.tasks.Tasks.width()) { listener => try serve_shard(listener, api) }?
         }
         .Ok(())
     } catch {
         std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
         config.Error { issues } => .Err(std.text.show(config.Error { issues })),
-        plasma.harden.ConfigError { message } => .Err(message),
-        plasma.cache.ConfigError { message } => .Err(message),
-        plasma.openapi.DocumentError { message } => .Err(message),
-        plasma.versioning.ConfigError { message } => .Err(message),
+        garlic.harden.ConfigError { message } => .Err(message),
+        garlic.cache.ConfigError { message } => .Err(message),
+        garlic.openapi.DocumentError { message } => .Err(message),
+        garlic.versioning.ConfigError { message } => .Err(message),
         // Only `metrics.Error` is left: the registry refused the request histogram.
         e => .Err("metrics: ${std.text.show(e)}"),
     }
@@ -200,18 +200,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     0
 }
 
-/// How the to-do API tunes `plasma.stack`'s defaults. Redirecting to https is off unless
+/// How the to-do API tunes `garlic.stack`'s defaults. Redirecting to https is off unless
 /// `https_redirect`: without a TLS proxy in front, local plain-http clients would be sent to an
 /// https port nobody serves.
-pub fn api_options(document: str, https_redirect: bool) -> plasma.stack.ApiOptions {
-    plasma.stack.ApiOptions {
+pub fn api_options(document: str, https_redirect: bool) -> garlic.stack.ApiOptions {
+    garlic.stack.ApiOptions {
         contract: Todos.Http.contract(),
         authorization: authorization(),
         hosts: allowed_hosts(),
         cors: cors_policies(),
         rate_limits: rate_limits(),
         timeouts: timeouts(),
-        https_redirect: plasma.harden.HttpsRedirectOptions { enabled: https_redirect },
+        https_redirect: garlic.harden.HttpsRedirectOptions { enabled: https_redirect },
         compression: compression(),
         decompression: decompression(),
         response_cache: response_caching(),
@@ -222,35 +222,35 @@ pub fn api_options(document: str, https_redirect: bool) -> plasma.stack.ApiOptio
     }
 }
 
-/// One thread of the server: the app's own layers, inside `plasma.stack`'s defaults.
-priv fn serve_shard(listener: std.os.Fd, api: plasma.stack.ApiOptions) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+/// One thread of the server: the app's own layers, inside `garlic.stack`'s defaults.
+priv fn serve_shard(listener: std.os.Fd, api: garlic.stack.ApiOptions) needs { TodoStore, garlic.validation.Messages, garlic.auth.Authenticator, garlic.harden.ClientInfo, garlic.harden.RateLimitStore, garlic.cache.HybridCache, garlic.observe.HttpMetrics, garlic.sse.EventLog, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         provide {
             // One text line per request on stderr, and lines the handlers write tagged with
             // their request's trace and route.
             std.Log.Null,
             log.Stderr(log.Stderr.Config {}),
-            plasma.observe.TaggedLog,
-            plasma.authz.Caller.Slot,
-            plasma.versioning.Requested.Slot,
+            garlic.observe.TaggedLog,
+            garlic.authz.Caller.Slot,
+            garlic.versioning.Requested.Slot,
             TodoChecks,
             TodosApp,
             http.Exchange.FromApp,
             // Inside `Authorize`, so it only sees authorized requests, with their caller.
-            plasma.cache.OutputCache(api.contract, output_cache()),
+            garlic.cache.OutputCache(api.contract, output_cache()),
             // Inside `Authorize` too, so a stream needs a signed-in caller.
-            plasma.sse.Streams(api.contract, plasma.sse.StreamOptions {}),
+            garlic.sse.Streams(api.contract, garlic.sse.StreamOptions {}),
             // Outside the app's own layers, so a version a route doesn't have is refused before
             // the cache or a stream sees it.
-            plasma.versioning.ApiVersioning(api.contract, versions()),
+            garlic.versioning.ApiVersioning(api.contract, versions()),
             http.SseHub.None,
             http.Ticker.None,
         } {
-            plasma.stack.serve_api_on(listener, api)?
+            garlic.stack.serve_api_on(listener, api)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
-        plasma.versioning.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        garlic.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        garlic.versioning.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }

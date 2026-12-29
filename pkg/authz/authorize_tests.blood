@@ -1,4 +1,4 @@
-namespace plasma.authz
+namespace garlic.authz
 
 @derive(http.Api)
 @http.Api(prefix: "/v1")
@@ -31,7 +31,7 @@ priv layer AzTestLive: AzTest needs { Caller } {
         }
     }
     fn me() -> str fails { http.Answered } {
-        let .Some(p) = Caller.find() else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+        let .Some(p) = Caller.find() else { fail http.Answered { answer: garlic.results.unauthorized("") } }
         let claims: Vec<str> = ["${c.0}=${c.1}" for c in p.claims]
         "${p.scheme}:${p.subject}:${std.text.join(p.roles, ",")}:${std.text.join(p.scopes, ",")}:${std.text.join(claims, ",")}"
     }
@@ -58,13 +58,13 @@ priv service AuthCount {
 }
 
 /// Counts calls to the authenticator below it.
-priv layer CountingAuth: plasma.auth.Authenticator, AuthCount needs { plasma.auth.Authenticator } {
+priv layer CountingAuth: garlic.auth.Authenticator, AuthCount needs { garlic.auth.Authenticator } {
     let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn authenticate(req: http.Request) -> plasma.auth.AuthResult {
+    fn authenticate(req: http.Request) -> garlic.auth.AuthResult {
         let _ = n.fetch_add(1, .SeqCst)
-        plasma.auth.Authenticator.authenticate(req)
+        garlic.auth.Authenticator.authenticate(req)
     }
-    fn schemes() -> Vec<plasma.auth.Scheme> { plasma.auth.Authenticator.schemes() }
+    fn schemes() -> Vec<garlic.auth.Scheme> { garlic.auth.Authenticator.schemes() }
     fn calls() -> u64 { n.load(.SeqCst) }
 }
 
@@ -188,7 +188,7 @@ test "the route index answers by route id, wherever the app numbers its routes" 
 }
 
 test "decide: anonymous allows, missing or bad credentials challenge, policies forbid" {
-    let ada: plasma.core.Principal = plasma.core.Principal { subject: "ada", scheme: "Bearer", roles: ["editor"], scopes: ["a", "b"], claims: [("tenant", "acme")] }
+    let ada: garlic.core.Principal = garlic.core.Principal { subject: "ada", scheme: "Bearer", roles: ["editor"], scopes: ["a", "b"], claims: [("tenant", "acme")] }
     let editor: Policy = Policy.named("e").require_role(["admin", "editor"])
     let scoped: Policy = Policy.named("s").require_scope(["a", "b"])
     let acme: Policy = Policy.named("t").require_claim("tenant", ["acme", "beta"])
@@ -208,19 +208,19 @@ test "decide: anonymous allows, missing or bad credentials challenge, policies f
     assert decide(.Policies([Policy.named("x").require_scope(["c"]), Policy.named("y").require_role(["admin"])]), .Success(ada)) == .Forbid { insufficient_scope: false }
 }
 
-priv fn api_keys() -> plasma.auth.ApiKeyOptions {
-    plasma.auth.ApiKeyOptions {
+priv fn api_keys() -> garlic.auth.ApiKeyOptions {
+    garlic.auth.ApiKeyOptions {
         keys: [
-            plasma.auth.ApiKey { key: "k-reporting-0123456789", principal: plasma.core.Principal { subject: "reporting", scheme: "", roles: ["reader"] } },
-            plasma.auth.ApiKey { key: "k-admin-9876543210", principal: plasma.core.Principal { subject: "ops", scheme: "", roles: ["admin"] } },
+            garlic.auth.ApiKey { key: "k-reporting-0123456789", principal: garlic.core.Principal { subject: "reporting", scheme: "", roles: ["reader"] } },
+            garlic.auth.ApiKey { key: "k-admin-9876543210", principal: garlic.core.Principal { subject: "ops", scheme: "", roles: ["admin"] } },
         ],
     }
 }
 
 test "API keys authenticate their principal, and unknown keys are refused with an ApiKey challenge" {
-    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let keys: garlic.auth.ApiKeyOptions = api_keys()
     let rules: AuthorizationOptions = az_options()
-    provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
+    provide { garlic.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.get("/v1/ping").body_text()? == "pong"
         assert srv.get("/v1/me").status == 401
@@ -239,9 +239,9 @@ test "API keys authenticate their principal, and unknown keys are refused with a
 }
 
 test "Authorize authenticates once and hands the caller to the handler, only for that request" {
-    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let keys: garlic.auth.ApiKeyOptions = api_keys()
     let rules: AuthorizationOptions = az_options()
-    provide { plasma.auth.Authenticator.ApiKeys(keys), CountingAuth, Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
+    provide { garlic.auth.Authenticator.ApiKeys(keys), CountingAuth, Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules) } {
         let srv: http.TestServer = http.TestServer.new()?
         let me = srv.call(http.TestReq.get("/v1/me").header("X-API-Key", "k-admin-9876543210"))
         assert me.body_text()? == "ApiKey:ops:admin::"
@@ -264,7 +264,7 @@ test "a bearer token's roles, scopes and other claims become the principal" {
     let rules: AuthorizationOptions = az_options()
     provide {
         std.sys.Clock.Fixed,
-        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        garlic.auth.Authenticator.JwtBearer(move key, garlic.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
         Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
     } {
         let now: i64 = std.time.wall_ns() / 1_000_000_000
@@ -297,7 +297,7 @@ test "a bearer token missing only scopes gets an insufficient_scope challenge na
     let rules: AuthorizationOptions = az_options()
     provide {
         std.sys.Clock.Fixed,
-        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        garlic.auth.Authenticator.JwtBearer(move key, garlic.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
         Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
     } {
         let now: i64 = std.time.wall_ns() / 1_000_000_000
@@ -332,12 +332,12 @@ priv fn scheme_options() -> AuthorizationOptions {
 test "policies limit the schemes an endpoint accepts, and a 401 challenges for each of them" {
     let secret: str = "unit-test-secret-of-at-least-32-bytes"
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(secret))?
-    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let keys: garlic.auth.ApiKeyOptions = api_keys()
     let rules: AuthorizationOptions = scheme_options()
     provide {
         std.sys.Clock.Fixed,
-        plasma.auth.Authenticator.JwtBearer(move key, plasma.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
-        plasma.auth.Authenticator.AlsoApiKeys(keys), CountingAuth,
+        garlic.auth.Authenticator.JwtBearer(move key, garlic.auth.JwtBearerOptions { issuer: "iss", audience: "aud" }),
+        garlic.auth.Authenticator.AlsoApiKeys(keys), CountingAuth,
         Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(AzTest.Http.contract(), rules),
     } {
         let now: i64 = std.time.wall_ns() / 1_000_000_000
@@ -380,9 +380,9 @@ test "the plan shows each policy's schemes, and Authorize refuses schemes it doe
     let compiled: Result<Plan, ConfigError> = try Plan.compile(c, disjoint)
     assert compiled.err() == .Some(ConfigError { message: "the policies on POST /v1/notes accept no authentication scheme in common" })
     // A scheme the Authenticator doesn't have, such as a typo, stops Authorize from starting.
-    let keys: plasma.auth.ApiKeyOptions = api_keys()
+    let keys: garlic.auth.ApiKeyOptions = api_keys()
     let started: Result<str, ConfigError> = try {
-        provide { plasma.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(c, scheme_options()) } { "started" }
+        provide { garlic.auth.Authenticator.ApiKeys(keys), Caller.Slot, AzTestLive, AzTest.Http.App, http.Exchange.FromApp, Authorize(c, scheme_options()) } { "started" }
     }
     assert started == .Err(ConfigError { message: "an authorization policy accepts scheme 'Bearer', which the Authenticator doesn't have" })
 }

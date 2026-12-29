@@ -1,4 +1,4 @@
-namespace plasma.results
+namespace garlic.results
 
 @derive(http.Api)
 pub service ProblemTest {
@@ -31,7 +31,7 @@ priv layer ProblemTestLive: ProblemTest {
     fn secured() -> str { "never" }
 }
 
-/// Refuses `/secured` from the head, as `plasma.authz.Authorize` does.
+/// Refuses `/secured` from the head, as `garlic.authz.Authorize` does.
 priv layer Challenge: http.Exchange needs { http.Exchange } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if std.bytes.eq(req.path(), b"/secured") { return http.ExchangeHeadVerdict.Reply(unauthorized("Bearer")) }

@@ -1,4 +1,4 @@
-namespace plasma.harden
+namespace garlic.harden
 
 @derive(http.Api)
 @http.Api(prefix: "/v1")

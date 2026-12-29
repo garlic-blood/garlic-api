@@ -1,6 +1,6 @@
 /// Which hosts and schemes a server answers: [[AllowedHosts]] (.NET's `AllowedHosts` and
 /// `UseHostFiltering`) and [[HttpsRedirection]] (`UseHttpsRedirection`).
-namespace plasma.harden
+namespace garlic.harden
 
 /// .NET's `AllowedHosts`: answers `400` to any request whose host isn't in `hosts`, routed or
 /// not, before anything else sees it. A pattern is a host name (`"api.example.com"`), a

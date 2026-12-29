@@ -35,31 +35,31 @@ priv layer ShardTag(index: u64): http.Exchange needs { http.Exchange } {
     ..
 }
 
-/// One shard: the served stack, `plasma.stack.serve_api_on` with todo_api's options, around the
+/// One shard: the served stack, `garlic.stack.serve_api_on` with todo_api's options, around the
 /// shared store, authenticator, rate-limit counters and cache, tagged with the shard's number.
-priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, plasma.validation.Messages, plasma.auth.Authenticator, plasma.harden.ClientInfo, plasma.harden.RateLimitStore, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn parallel_shard(listener: std.os.Fd) needs { TodoStore, garlic.validation.Messages, garlic.auth.Authenticator, garlic.harden.ClientInfo, garlic.harden.RateLimitStore, garlic.cache.HybridCache, garlic.observe.HttpMetrics, garlic.sse.EventLog, Fleet, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let index: u64 = Fleet.join()
-    let api: plasma.stack.ApiOptions = api_options("", false)
+    let api: garlic.stack.ApiOptions = api_options("", false)
     api.serve = http.ServeOptions { tick_ms: .Some(5), drain_ms: 200 }
     try {
         provide {
             std.Log.Null,
-            plasma.observe.RequestContext.None,
-            plasma.authz.Caller.Slot,
+            garlic.observe.RequestContext.None,
+            garlic.authz.Caller.Slot,
             TodoChecks,
             TodosApp,
             http.Exchange.FromApp,
-            plasma.cache.OutputCache(api.contract, output_cache()),
-            plasma.sse.Streams(api.contract, plasma.sse.StreamOptions {}),
+            garlic.cache.OutputCache(api.contract, output_cache()),
+            garlic.sse.Streams(api.contract, garlic.sse.StreamOptions {}),
             ShardTag(index),
             http.SseHub.None,
             StopWhenAsked,
         } {
-            plasma.stack.serve_api_on(listener, api)?
+            garlic.stack.serve_api_on(listener, api)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
-        plasma.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
+        garlic.cache.ConfigError { message } => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, message),
     }
 }
 
@@ -177,15 +177,15 @@ priv fn drive(port: u16, token: str) -> Seen needs { std.sys.Net, std.sys.Clock 
 
 test "serve_parallel: every shard answers from one store and one rate limit" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         // A free port: bind one, note it, and let the shards bind it again.
@@ -195,7 +195,7 @@ test "serve_parallel: every shard answers from one store and one rate limit" {
         assert port != 0
         let ada: str = token("ada", [], ["todos:write"])?
         let seen: Seen = scope {
-            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { garlic.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
             let client: std.tasks.Task<Seen, std.sys.IoError> = fork {
                 defer { Fleet.stop() }
                 drive(port, ada)?
@@ -249,15 +249,15 @@ priv fn overlap(port: u16, ada: str, bob: str) -> ((u16, str), (u16, str)) needs
 
 test "a request handled between another's head and its body doesn't take that caller" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         let probe: std.os.Fd = http.listen(0)?
@@ -268,7 +268,7 @@ test "a request handled between another's head and its body doesn't take that ca
         let bob: str = token("bob", [], ["todos:write"])?
         let (slow, quick): ((u16, str), (u16, str)) = scope {
             // One shard, so both connections share one Authorize and one Caller.
-            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { garlic.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
             let client: std.tasks.Task<((u16, str), (u16, str)), std.sys.IoError> = fork {
                 defer { Fleet.stop() }
                 overlap(port, ada, bob)?
@@ -285,29 +285,29 @@ test "a request handled between another's head and its body doesn't take that ca
 
 test "the served stack refuses a bad rule on every shard and reports it once, before serving" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
-    let bad_auth: plasma.stack.ApiOptions = api_options("", false)
-    bad_auth.authorization.rules.push(plasma.authz.EndpointRule { operation: "nope", policy: "admin" })
-    let bad_limit: plasma.stack.ApiOptions = api_options("", false)
-    bad_limit.rate_limits.rules.push(plasma.harden.RateLimitRule { operation: "nope", policy: "writes" })
-    let bad_host: plasma.stack.ApiOptions = api_options("", false)
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
+    let bad_auth: garlic.stack.ApiOptions = api_options("", false)
+    bad_auth.authorization.rules.push(garlic.authz.EndpointRule { operation: "nope", policy: "admin" })
+    let bad_limit: garlic.stack.ApiOptions = api_options("", false)
+    bad_limit.rate_limits.rules.push(garlic.harden.RateLimitRule { operation: "nope", policy: "writes" })
+    let bad_host: garlic.stack.ApiOptions = api_options("", false)
     bad_host.hosts.push("*.")
-    let bad_redirect: plasma.stack.ApiOptions = api_options("", true)
+    let bad_redirect: garlic.stack.ApiOptions = api_options("", true)
     bad_redirect.https_redirect.https_port = 0
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}),
     } {
         for (api, says) in [(bad_auth, "nope"), (bad_limit, "nope"), (bad_host, "*."), (bad_redirect, "port 0")] {
             let probe: std.os.Fd = http.listen(0)?
             let port: u16 = (try std.sys.Net.local_port(probe)).ok() ?? 0
             std.sys.Net.close_quiet(move probe)
-            let served: Result<(), std.sys.IoError> = try plasma.host.serve_parallel(port, SHARDS) { listener => try serve_shard(listener, api) }
+            let served: Result<(), std.sys.IoError> = try garlic.host.serve_parallel(port, SHARDS) { listener => try serve_shard(listener, api) }
             let .Err(e) = served else { assert false; return }
             let message: str = std.text.show(e)
             assert message.contains("configuration: ") && message.contains(says)
@@ -317,15 +317,15 @@ test "the served stack refuses a bad rule on every shard and reports it once, be
 
 test "the served stack: probes need no token, and refusals carry security headers" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         let probe: std.os.Fd = http.listen(0)?
@@ -333,7 +333,7 @@ test "the served stack: probes need no token, and refusals carry security header
         std.sys.Net.close_quiet(move probe)
         assert port != 0
         let answers: Vec<Answer> = scope {
-            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { garlic.host.serve_parallel(port, 1) { listener => try parallel_shard(listener) }? }
             let client: std.tasks.Task<Vec<Answer>, std.sys.IoError> = fork {
                 defer { Fleet.stop() }
                 wait_ready(port)?
@@ -433,15 +433,15 @@ priv fn stream_todos(port: u16, ada: str, bob: str) -> Streamed needs { std.sys.
 
 test "the event stream sends the caller's changes from every shard, and only theirs" {
     let key: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str(SECRET))?
-    let proxy: plasma.harden.ForwardedOptions = forwarding()
-    let limits: plasma.harden.RateLimitOptions = rate_limits()
+    let proxy: garlic.harden.ForwardedOptions = forwarding()
+    let limits: garlic.harden.RateLimitOptions = rate_limits()
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks,
-        TodoStore.Memory, plasma.validation.Messages.English, plasma.sse.EventLog.Memory(plasma.sse.EventLogOptions {}),
-        plasma.auth.Authenticator.JwtBearer(move key, bearer_options()),
-        plasma.harden.Peer.Fixed("127.0.0.1", false), plasma.harden.ClientInfo.Forwarded(proxy), plasma.harden.RateLimitStore.Memory(limits),
-        plasma.cache.DistributedCache.None, plasma.cache.HybridCache.Memory(hybrid_cache()),
-        plasma.observe.HttpMetrics.Memory(plasma.observe.HttpMetricsOptions {}),
+        TodoStore.Memory, garlic.validation.Messages.English, garlic.sse.EventLog.Memory(garlic.sse.EventLogOptions {}),
+        garlic.auth.Authenticator.JwtBearer(move key, bearer_options()),
+        garlic.harden.Peer.Fixed("127.0.0.1", false), garlic.harden.ClientInfo.Forwarded(proxy), garlic.harden.RateLimitStore.Memory(limits),
+        garlic.cache.DistributedCache.None, garlic.cache.HybridCache.Memory(hybrid_cache()),
+        garlic.observe.HttpMetrics.Memory(garlic.observe.HttpMetricsOptions {}),
         Fleet.Live,
     } {
         let probe: std.os.Fd = http.listen(0)?
@@ -451,7 +451,7 @@ test "the event stream sends the caller's changes from every shard, and only the
         let ada: str = token("ada", [], ["todos:write"])?
         let bob: str = token("bob", [], ["todos:write"])?
         let seen: Streamed = scope {
-            let server: std.tasks.Task<(), std.sys.IoError> = fork { plasma.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
+            let server: std.tasks.Task<(), std.sys.IoError> = fork { garlic.host.serve_parallel(port, SHARDS) { listener => try parallel_shard(listener) }? }
             let client: std.tasks.Task<Streamed, std.sys.IoError> = fork {
                 defer { Fleet.stop() }
                 stream_todos(port, ada, bob)?

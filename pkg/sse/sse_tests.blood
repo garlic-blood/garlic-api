@@ -1,4 +1,4 @@
-namespace plasma.sse
+namespace garlic.sse
 
 @derive(std.Json, Copy, Eq, Show)
 pub struct Tick {

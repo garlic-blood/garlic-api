@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measures plasma.cache on the to-do example: the same requests with caching on, as the example
+# Measures garlic.cache on the to-do example: the same requests with caching on, as the example
 # ships, and off. Builds two copies of the example in a scratch copy of the workspace, both with
 # the rate limits raised so a load test isn't refused. The uncached copy drops the output cache
 # and lets the HybridCache store nothing. Each server fills its store to the example's 100,000
@@ -36,8 +36,8 @@ copy() {
 
 copy cached
 copy uncached
-patch "$work/uncached/examples/todo_api/main.blood" 's/\n\s*plasma\.cache\.OutputCache\(contract, output_cache\(\)\),//'
-patch "$work/uncached/examples/todo_api/api.blood" 's/plasma\.cache\.HybridCacheOptions \{\} \}/plasma.cache.HybridCacheOptions { max_value_bytes: 0 } }/'
+patch "$work/uncached/examples/todo_api/main.blood" 's/\n\s*garlic\.cache\.OutputCache\(contract, output_cache\(\)\),//'
+patch "$work/uncached/examples/todo_api/api.blood" 's/garlic\.cache\.HybridCacheOptions \{\} \}/garlic.cache.HybridCacheOptions { max_value_bytes: 0 } }/'
 for v in cached uncached; do
   (cd "$work/$v" && blood --db "$work/$v.db" build todo_api.main -o "$work/$v.bin" >/dev/null)
 done

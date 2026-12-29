@@ -1,4 +1,4 @@
-/// Key sources for `plasma.jose.JwtKeys` that fetch an identity provider's signing keys, the
+/// Key sources for `garlic.jose.JwtKeys` that fetch an identity provider's signing keys, the
 /// way .NET's `AddJwtBearer` with an `Authority` does: [[Fetch]] reads a JWK Set URL, and
 /// [[Discover]] finds it through the provider's OpenID Connect discovery document.
 ///
@@ -7,7 +7,7 @@
 /// [[Options.min_refetch_secs]], so tokens with made-up `kid`s can't turn every request into a
 /// fetch. A failed fetch keeps the keys from the last one that worked. Documents come through
 /// [[KeyFetch]]; provide [[KeyFetch.Https]] in production.
-namespace plasma.jwks
+namespace garlic.jwks
 
 /// How a source caches keys, after .NET's `ConfigurationManager`.
 @derive(Copy, Eq, Show)
@@ -19,24 +19,24 @@ pub struct Options {
 }
 
 /// The keys at the JWK Set `url`, such as `https://www.googleapis.com/oauth2/v3/certs`.
-pub layer Fetch(url: str, options: Options): plasma.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
+pub layer Fetch(url: str, options: Options): garlic.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
     let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache {})
 
-    fn find(kid: Option<str>) -> Vec<plasma.jose.JwtKey> { find_cached(cache, url, false, kid, options) }
+    fn find(kid: Option<str>) -> Vec<garlic.jose.JwtKey> { find_cached(cache, url, false, kid, options) }
 }
 
 /// The keys of the OpenID Provider `issuer`, from the `jwks_uri` in its discovery document at
 /// `$issuer/.well-known/openid-configuration` (OpenID Connect Discovery 1.0). The document must
 /// name `issuer` as its issuer exactly, so set it to the same string as
-/// `plasma.auth.JwtBearerOptions.issuer`.
-pub layer Discover(issuer: str, options: Options): plasma.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
+/// `garlic.auth.JwtBearerOptions.issuer`.
+pub layer Discover(issuer: str, options: Options): garlic.jose.JwtKeys needs { KeyFetch, std.sys.Clock } {
     let cache: std.sync.Shared<std.sync.Mutex<Cache>> = std.sync.Shared.new_mutex<Cache>(Cache {})
 
-    fn find(kid: Option<str>) -> Vec<plasma.jose.JwtKey> { find_cached(cache, issuer, true, kid, options) }
+    fn find(kid: Option<str>) -> Vec<garlic.jose.JwtKey> { find_cached(cache, issuer, true, kid, options) }
 }
 
 priv struct Cache {
-    keys: Vec<plasma.jose.JwtKey> = []
+    keys: Vec<garlic.jose.JwtKey> = []
     /// When the last fetch that worked started, in Unix seconds.
     fetched_at: Option<i64> = .None
     /// When the last fetch started, whether or not it worked.
@@ -45,10 +45,10 @@ priv struct Cache {
 
 /// The cached keys matching `kid`, fetching first when the cache is empty or old, or has no key
 /// named `kid`, and no fetch started in the last `options.min_refetch_secs`.
-priv fn find_cached(cache: std.sync.Shared<std.sync.Mutex<Cache>>, source: str, discover: bool, kid: Option<str>, options: Options) -> Vec<plasma.jose.JwtKey> needs { KeyFetch, std.sys.Clock } {
+priv fn find_cached(cache: std.sync.Shared<std.sync.Mutex<Cache>>, source: str, discover: bool, kid: Option<str>, options: Options) -> Vec<garlic.jose.JwtKey> needs { KeyFetch, std.sys.Clock } {
     let now: i64 = std.time.wall_ns() / 1_000_000_000
     let held: Cache = std.sync.Shared.with_mutex<Cache, Cache>(cache, |mut c: Cache| -> Cache { c.clone() })
-    let found: Vec<plasma.jose.JwtKey> = matching(held.keys, kid)
+    let found: Vec<garlic.jose.JwtKey> = matching(held.keys, kid)
     let fresh: bool = if held.fetched_at is .Some(at) { now - at < options.max_age_secs } else { false }
     if fresh && (kid.is_none() || !found.is_empty()) { return found }
     let go: bool = std.sync.Shared.with_mutex<Cache, bool>(cache, |mut c: Cache| -> bool {
@@ -57,9 +57,9 @@ priv fn find_cached(cache: std.sync.Shared<std.sync.Mutex<Cache>>, source: str, 
         !recent
     })
     if !go { return found }
-    let fetched: Result<Vec<plasma.jose.JwtKey>, str> = fetch_keys(source, discover)
+    let fetched: Result<Vec<garlic.jose.JwtKey>, str> = fetch_keys(source, discover)
     let .Ok(keys) = fetched else { return found }
-    let out: Vec<plasma.jose.JwtKey> = matching(keys, kid)
+    let out: Vec<garlic.jose.JwtKey> = matching(keys, kid)
     std.sync.Shared.with_mutex<Cache, ()>(cache, |mut c: Cache| {
         c.keys = keys.clone()
         c.fetched_at = .Some(now)
@@ -67,8 +67,8 @@ priv fn find_cached(cache: std.sync.Shared<std.sync.Mutex<Cache>>, source: str, 
     out
 }
 
-priv fn matching(keys: Vec<plasma.jose.JwtKey>, kid: Option<str>) -> Vec<plasma.jose.JwtKey> {
-    let out: Vec<plasma.jose.JwtKey> = []
+priv fn matching(keys: Vec<garlic.jose.JwtKey>, kid: Option<str>) -> Vec<garlic.jose.JwtKey> {
+    let out: Vec<garlic.jose.JwtKey> = []
     for k in keys {
         if k.matches(kid) { out.push(k.clone()) }
     }
@@ -77,7 +77,7 @@ priv fn matching(keys: Vec<plasma.jose.JwtKey>, kid: Option<str>) -> Vec<plasma.
 
 /// The keys at `source`: a JWK Set URL, or with `discover`, the issuer whose discovery
 /// document names one.
-priv fn fetch_keys(source: str, discover: bool) -> Result<Vec<plasma.jose.JwtKey>, str> needs { KeyFetch } {
+priv fn fetch_keys(source: str, discover: bool) -> Result<Vec<garlic.jose.JwtKey>, str> needs { KeyFetch } {
     let url: str = source.clone()
     if discover {
         let base: str = if source.ends_with("/") { source[0..source.len() - 1].clone() } else { source.clone() }
@@ -89,7 +89,7 @@ priv fn fetch_keys(source: str, discover: bool) -> Result<Vec<plasma.jose.JwtKey
         url = u
     }
     let body: str = KeyFetch.get(url)?
-    let parsed: Result<Vec<plasma.jose.JwtKey>, plasma.jose.KeyError> = try plasma.jose.jwk_set(body)
+    let parsed: Result<Vec<garlic.jose.JwtKey>, garlic.jose.KeyError> = try garlic.jose.jwk_set(body)
     match parsed {
         .Ok(keys) => .Ok(keys),
         .Err(e) => .Err(e.message),

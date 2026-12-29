@@ -1,4 +1,4 @@
-namespace plasma.jwks
+namespace garlic.jwks
 
 /// What the fake identity provider serves, and every URL it was asked for.
 priv struct Web {
@@ -41,7 +41,7 @@ priv layer FakeWeb: KeyFetch, WebControl {
 
 priv const KEYS_URL: str = "https://login.example.com/keys"
 
-priv fn kids(keys: Vec<plasma.jose.JwtKey>) -> Vec<str> {
+priv fn kids(keys: Vec<garlic.jose.JwtKey>) -> Vec<str> {
     [k.kid.clone() ?? "" for k in keys]
 }
 
@@ -52,24 +52,24 @@ priv fn advance(secs: i64) needs { std.sys.Clock.TestControl } {
 test "keys are cached, and an unknown kid fetches again at most once per refetch interval" {
     provide { std.sys.Clock.Test, FakeWeb, Fetch(KEYS_URL, Options { max_age_secs: 3600, min_refetch_secs: 300 }) } {
         WebControl.serve(KEYS_URL, JWKS_V1)
-        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
-        assert kids(plasma.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
+        assert kids(garlic.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
+        assert kids(garlic.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
         assert WebControl.asked().len() == 1
 
         // The provider rotates in rsa-2. A token naming it arrives before the refetch interval
         // has passed since the first fetch: no fetch, so made-up kids can't force one.
         WebControl.serve(KEYS_URL, JWKS_V2)
         advance(10)
-        assert plasma.jose.JwtKeys.find(.Some("rsa-2")).is_empty()
-        assert plasma.jose.JwtKeys.find(.Some("made-up")).is_empty()
+        assert garlic.jose.JwtKeys.find(.Some("rsa-2")).is_empty()
+        assert garlic.jose.JwtKeys.find(.Some("made-up")).is_empty()
         assert WebControl.asked().len() == 1
 
         // After it, the unknown kid fetches again and finds the new key.
         advance(300)
-        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-2"))) == ["rsa-2"]
+        assert kids(garlic.jose.JwtKeys.find(.Some("rsa-2"))) == ["rsa-2"]
         assert WebControl.asked().len() == 2
         // A kid that's still unknown doesn't fetch again right away.
-        assert plasma.jose.JwtKeys.find(.Some("made-up")).is_empty()
+        assert garlic.jose.JwtKeys.find(.Some("made-up")).is_empty()
         assert WebControl.asked().len() == 2
     }
 }
@@ -77,14 +77,14 @@ test "keys are cached, and an unknown kid fetches again at most once per refetch
 test "old keys are fetched again, and a failed fetch keeps the last keys that worked" {
     provide { std.sys.Clock.Test, FakeWeb, Fetch(KEYS_URL, Options { max_age_secs: 3600, min_refetch_secs: 300 }) } {
         WebControl.serve(KEYS_URL, JWKS_V1)
-        assert plasma.jose.JwtKeys.find(.None).len() == 7
+        assert garlic.jose.JwtKeys.find(.None).len() == 7
         advance(3600)
         WebControl.serve(KEYS_URL, "not json")
-        assert kids(plasma.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
+        assert kids(garlic.jose.JwtKeys.find(.Some("rsa-1"))) == ["rsa-1"]
         assert WebControl.asked().len() == 2
         advance(300)
         WebControl.serve(KEYS_URL, JWKS_V2)
-        assert plasma.jose.JwtKeys.find(.None).len() == 8
+        assert garlic.jose.JwtKeys.find(.None).len() == 8
         assert WebControl.asked().len() == 3
     }
 }
@@ -94,13 +94,13 @@ test "discovery reads jwks_uri from the issuer's metadata, which must name the s
     provide { std.sys.Clock.Test, FakeWeb, Discover("https://login.example.com", Options {}) } {
         WebControl.serve(metadata, DISCOVERY)
         WebControl.serve(KEYS_URL, JWKS_V1)
-        assert kids(plasma.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
+        assert kids(garlic.jose.JwtKeys.find(.Some("ec-1"))) == ["ec-1"]
         assert WebControl.asked() == [metadata.clone(), KEYS_URL]
     }
     provide { std.sys.Clock.Test, FakeWeb, Discover("https://login.example.com", Options {}) } {
         WebControl.serve(metadata, DISCOVERY.replace("https://login.example.com\",\"jwks_uri", "https://evil.example.com\",\"jwks_uri"))
         WebControl.serve(KEYS_URL, JWKS_V1)
-        assert plasma.jose.JwtKeys.find(.Some("ec-1")).is_empty()
+        assert garlic.jose.JwtKeys.find(.Some("ec-1")).is_empty()
         assert WebControl.asked() == [metadata.clone()]
     }
 }

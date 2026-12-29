@@ -2,7 +2,7 @@
 /// (.NET's `UseForwardedHeaders`). [[ClientInfo]] answers it. [[AllowedHosts]],
 /// [[HttpsRedirection]] and [[RateLimit]] all ask it, so the host check, the scheme and the
 /// per-client limits agree on one answer.
-namespace plasma.harden
+namespace garlic.harden
 
 /// Options that can't work, such as a trusted proxy that isn't an address or a rule naming an
 /// operation the API doesn't have. Middleware refuses to start with them.

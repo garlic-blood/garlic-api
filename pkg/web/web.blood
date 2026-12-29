@@ -1,4 +1,4 @@
-/// Web pages for a plasma app, built with blood-web (`web`): what ASP.NET Core's Razor Pages,
+/// Web pages for a Garlic app, built with blood-web (`web`): what ASP.NET Core's Razor Pages,
 /// static files and antiforgery are to its minimal APIs.
 ///
 /// blood-web renders a `web.View` to HTML on the server and hydrates its WASM islands in the
@@ -6,13 +6,13 @@
 /// `@derive(http.Api)` service that returns [[page]] or [[render]], so pages share routing,
 /// authentication, authorization and middleware with the API next to them. [[Assets]] serves
 /// what the browser loads afterwards: `blood-dom.js`, island modules and stylesheets.
-namespace plasma.web
+namespace garlic.web
 
 /// Where [[render]] tells pages to load blood-dom.js from: an `Assets` route at `/assets/*path`.
 pub const RUNTIME_SRC: str = "/assets/blood-dom.js"
 
 /// A `200` HTML answer with `doc`. It sets two headers itself, which
-/// `plasma.harden.SecurityHeaders` then leaves alone because its defaults suit a JSON API:
+/// `garlic.harden.SecurityHeaders` then leaves alone because its defaults suit a JSON API:
 ///
 /// - `Content-Security-Policy` loads scripts, styles and islands from this origin only. Inline
 ///   scripts run only with `doc.head.nonce`, so without one the page is rendered in blood-web's
@@ -49,10 +49,10 @@ pub fn redirect(location: str) -> http.Response {
 /// `origin`, this site's own origin such as `https://example.com`. A request with neither
 /// header is refused, because only a non-browser client omits both, and it gains nothing from
 /// a form. This replaces antiforgery tokens: there is no token to render or keep.
-pub fn check_same_origin(req: http.Request, origin: str) -> () fails { plasma.results.Forbidden } {
+pub fn check_same_origin(req: http.Request, origin: str) -> () fails { garlic.results.Forbidden } {
     let from: str = req.header("Origin") ?? ""
     let site: str = req.header("Sec-Fetch-Site") ?? ""
-    if !web.check_csrf(from, site, origin) { fail plasma.results.Forbidden {} }
+    if !web.check_csrf(from, site, origin) { fail garlic.results.Forbidden {} }
 }
 
 /// Files the browser loads after a page: blood-dom.js, island `.wasm` modules, stylesheets,
@@ -63,7 +63,7 @@ pub fn check_same_origin(req: http.Request, origin: str) -> () fails { plasma.re
 /// @http.request(req)
 /// fn asset(path: str, req: http.Request) -> http.Response
 /// // ...
-/// fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+/// fn asset(path: str, req: http.Request) -> http.Response { garlic.web.Assets.respond(path, req) }
 /// ```
 pub shareable service Assets default Assets.None {
     /// The file at `path`, relative to where the assets are mounted, with its content type and a

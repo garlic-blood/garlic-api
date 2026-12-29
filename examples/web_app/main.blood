@@ -35,15 +35,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
         std.sys.Stdio.eprintln("web_app: serving http://localhost:$port with assets from $assets")
         provide {
             NoteStore.Memory,
-            plasma.validation.Messages.English,
-            plasma.web.Assets.Dir(assets),
+            garlic.validation.Messages.English,
+            garlic.web.Assets.Dir(assets),
             SiteLive(site),
             Site.Http.App,
             http.Exchange.FromApp,
-            plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+            garlic.harden.SecurityHeaders(garlic.harden.HeaderPolicy {}),
             http.SseHub.None,
         } {
-            plasma.host.serve(port)?
+            garlic.host.serve(port)?
         }
         .Ok(())
     } catch {

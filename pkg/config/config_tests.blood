@@ -1,4 +1,4 @@
-namespace plasma.config
+namespace garlic.config
 
 @derive(Copy, std.Json, std.JsonSchema)
 pub struct Limits {
@@ -15,9 +15,9 @@ pub struct Upstream {
 @derive(Copy, std.Json, std.JsonSchema, std.Eq, std.Show)
 pub enum Level { Debug, Info, Warn }
 
-@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+@derive(std.Json, std.JsonSchema, garlic.validation.Validate)
 pub struct Settings {
-    @plasma.validation.Validate(min: 1, max: 65535)
+    @garlic.validation.Validate(min: 1, max: 65535)
     pub port: u16 = 8080,
     pub name: str,
     pub debug: bool = false,
@@ -26,7 +26,7 @@ pub struct Settings {
     pub limits: Limits = Limits {},
     pub upstreams: Vec<Upstream> = [],
     pub contact: Option<str> = .None,
-    @plasma.validation.Validate(min_length: 32)
+    @garlic.validation.Validate(min_length: 32)
     pub secret: Secret = Secret.none(),
 }
 
@@ -123,7 +123,7 @@ test "a required field inside a list item is only missing when the item is there
 
 test "validation rules run at load, and a secret never shows" {
     provide {
-        plasma.validation.Messages.English,
+        garlic.validation.Messages.English,
         std.sys.Env.Fixed(env([("APP_SECRET", "too-short-to-sign"), ("APP_PORT", "0")])),
         ConfigProvider.From([.Values { snapshot: values([("name", "x")]) }, .Env { prefix: "APP_" }]),
     } {
@@ -136,7 +136,7 @@ test "validation rules run at load, and a secret never shows" {
         assert !text.contains("too-short-to-sign")
     }
     let long: str = "0123456789abcdef0123456789abcdef"
-    provide { plasma.validation.Messages.English, ConfigProvider.Values(values([("name", "x"), ("secret", long.clone())])) } {
+    provide { garlic.validation.Messages.English, ConfigProvider.Values(values([("name", "x"), ("secret", long.clone())])) } {
         let s: Settings = load_valid<Settings>("")?
         assert s.secret.expose() == long
         assert std.text.show(s.secret) == "<REDACTED>" && "${s.secret}" == "<REDACTED>"

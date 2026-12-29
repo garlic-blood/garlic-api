@@ -1,4 +1,4 @@
-namespace plasma.cache
+namespace garlic.cache
 
 @derive(http.Api)
 @http.Api(prefix: "/v1")

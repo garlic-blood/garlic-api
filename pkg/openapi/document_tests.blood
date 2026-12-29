@@ -1,4 +1,4 @@
-namespace plasma.openapi
+namespace garlic.openapi
 
 @derive(std.Json)
 pub struct Note {
@@ -33,7 +33,7 @@ pub service NoteApi {
     fn search(q: Option<str>) -> Vec<Note>
 
     @http.get(path: "/{id}")
-    fn get(id: u64) -> Note fails { plasma.results.NotFound, Gone }
+    fn get(id: u64) -> Note fails { garlic.results.NotFound, Gone }
 
     @http.post(path: "/", status: 201)
     fn create(input: NewNote) -> Note
@@ -42,13 +42,13 @@ pub service NoteApi {
     fn purge(id: u64) -> ()
 }
 
-priv fn rules() -> plasma.authz.AuthorizationOptions {
-    plasma.authz.AuthorizationOptions {
+priv fn rules() -> garlic.authz.AuthorizationOptions {
+    garlic.authz.AuthorizationOptions {
         policies: [
-            plasma.authz.Policy.named("write").require_scope(["notes:write", "notes:read"]),
-            plasma.authz.Policy.named("admin").require_role(["admin"]),
+            garlic.authz.Policy.named("write").require_scope(["notes:write", "notes:read"]),
+            garlic.authz.Policy.named("admin").require_role(["admin"]),
         ],
-        rules: [plasma.authz.require_operation("create", "write"), plasma.authz.require_group("/notes/admin", "admin")],
+        rules: [garlic.authz.require_operation("create", "write"), garlic.authz.require_group("/notes/admin", "admin")],
     }
 }
 
@@ -92,9 +92,9 @@ test "without authorization every operation is public" {
 }
 
 test "a rule naming a missing operation is an error, as Authorize refuses to start" {
-    let bad: plasma.authz.AuthorizationOptions = plasma.authz.AuthorizationOptions {
-        policies: [plasma.authz.Policy.named("p")],
-        rules: [plasma.authz.require_operation("nope", "p")],
+    let bad: garlic.authz.AuthorizationOptions = garlic.authz.AuthorizationOptions {
+        policies: [garlic.authz.Policy.named("p")],
+        rules: [garlic.authz.require_operation("nope", "p")],
     }
     let built: Result<str, DocumentError> = try document(NoteApi.Http.contract(), [NoteApi.schemas()], Options { authorization: .Some(bad) })
     assert built is .Err(e) && e.message.contains("nope")
@@ -136,7 +136,7 @@ test "parameters, bodies and results carry their schemas" {
 priv layer NotesLive: NoteApi {
     fn ping() -> str { "pong" }
     fn search(_q: Option<str>) -> Vec<Note> { [] }
-    fn get(id: u64) -> Note fails { plasma.results.NotFound, Gone } { Note { id, text: "" } }
+    fn get(id: u64) -> Note fails { garlic.results.NotFound, Gone } { Note { id, text: "" } }
     fn create(input: NewNote) -> Note { Note { id: 1, text: input.text.clone() } }
     fn purge(_id: u64) -> () { () }
 }
@@ -144,9 +144,9 @@ priv layer NotesLive: NoteApi {
 test "Serve answers the document and passes other requests on" {
     let text: str = document(NoteApi.Http.contract(), [NoteApi.schemas()], Options { authorization: .Some(rules()) })?
     provide {
-        std.sys.Clock.Fixed, plasma.auth.Authenticator.None, plasma.authz.Caller.Slot,
+        std.sys.Clock.Fixed, garlic.auth.Authenticator.None, garlic.authz.Caller.Slot,
         NotesLive, NoteApi.Http.App, http.Exchange.FromApp,
-        plasma.authz.Authorize(NoteApi.Http.contract(), rules()),
+        garlic.authz.Authorize(NoteApi.Http.contract(), rules()),
         Serve(text, ServeOptions {}),
     } {
         let srv: http.TestServer = http.TestServer.new()?
@@ -162,14 +162,14 @@ test "Serve answers the document and passes other requests on" {
 }
 
 test "an operation whose policy accepts some schemes lists only those" {
-    let limited: plasma.authz.AuthorizationOptions = rules()
+    let limited: garlic.authz.AuthorizationOptions = rules()
     limited.policies[0] = limited.policies[0].clone().accept_schemes(["ApiKey"])
     let d: std.json.Value = doc_of(Options { security: [("Bearer", SecurityScheme.Bearer {}), ("ApiKey", SecurityScheme.ApiKey {})], authorization: .Some(limited) })?
     assert op(d, "/notes", "post")?.get("security")?.encode() == r##"[{"ApiKey":["notes:write","notes:read"]}]"##
     // The rest still take either.
     assert op(d, "/notes", "get")?.get("security")?.encode() == r##"[{"Bearer":[]},{"ApiKey":[]}]"##
     // A scheme the document doesn't name is an error, so the document can't drift from the rules.
-    let typo: plasma.authz.AuthorizationOptions = rules()
+    let typo: garlic.authz.AuthorizationOptions = rules()
     typo.policies[0] = typo.policies[0].clone().accept_schemes(["Apikey"])
     let made: Result<str, DocumentError> = try document(NoteApi.Http.contract(), [], Options { security: [("Bearer", SecurityScheme.Bearer {}), ("ApiKey", SecurityScheme.ApiKey {})], authorization: .Some(typo) })
     assert made.err() == .Some(DocumentError { message: "an authorization policy accepts scheme 'Apikey', which Options.security doesn't name" })

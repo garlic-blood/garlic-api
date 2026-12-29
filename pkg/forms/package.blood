@@ -1,6 +1,6 @@
-/// `plasma.forms`: `multipart/form-data` uploads (.NET's `IFormFile` and `IFormCollection`).
+/// `garlic.forms`: `multipart/form-data` uploads (.NET's `IFormFile` and `IFormCollection`).
 Package {
-    name: "plasma.forms"
+    name: "garlic.forms"
     version: "0.1.0"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

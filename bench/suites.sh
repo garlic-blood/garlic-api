@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the HttpArena and the-benchmarker (v2) profiles against examples/bench_server on plasma's
+# Runs the HttpArena and the-benchmarker (v2) profiles against examples/bench_server on garlic's
 # http and against the same routes on ASP.NET Core minimal APIs (.NET 11, JIT and Native AOT),
 # with the methods of bench/todos.sh: pinned CPUs, a warm-up, then one timed oha run per
 # connection count. Prints one Markdown table per profile. Needs blood, dotnet 11, oha, node,
@@ -7,7 +7,7 @@
 #
 #     bench/suites.sh                                  # every profile
 #     PROFILES="arena-json tb-deserialization" bench/suites.sh
-#     SECONDS_PER_RUN=30 CONNECTIONS="1 64 512" SERVERS=plasma bench/suites.sh
+#     SECONDS_PER_RUN=30 CONNECTIONS="1 64 512" SERVERS=garlic bench/suites.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 duration="${SECONDS_PER_RUN:-10}s"
@@ -44,7 +44,7 @@ with open(sys.argv[2], "wb") as out:
 EOF
 head -n 1 "$out/json.lines" > "$out/json.one"
 
-blood build bench_server.main -o "$out/plasma" >/dev/null
+blood build bench_server.main -o "$out/garlic" >/dev/null
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 dotnet publish bench/aspnet-suites -c Release --artifacts-path "$out/dotnet-jit" -o "$out/aspnet-jit" >/dev/null
 dotnet publish bench/aspnet-suites -c Release -p:PublishAot=true --artifacts-path "$out/dotnet-aot" -o "$out/aspnet-aot" >/dev/null
@@ -99,7 +99,7 @@ for profile in "${profiles[@]}"; do
   echo "### $(title "$profile")"
   echo
   header
-  p=$((port++)); run "plasma bench_server, $threads threads" $p "$out/plasma" $p
+  p=$((port++)); run "garlic bench_server, $threads threads" $p "$out/garlic" $p
   p=$((port++)); run "ASP.NET Core 11, JIT" $p dotnet "$out/aspnet-jit/Suites.dll" $p
   p=$((port++)); run "ASP.NET Core 11, Native AOT" $p "$out/aspnet-aot/Suites" $p
 done

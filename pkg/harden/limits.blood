@@ -1,9 +1,9 @@
 /// Per-endpoint limits: [[RateLimit]] (.NET's `AddRateLimiter`, `RequireRateLimiting` and
 /// `DisableRateLimiting`) and [[RequestTimeouts]] (`AddRequestTimeouts`, `WithRequestTimeout`).
-/// Rules name endpoints as `plasma.authz` rules do: by the `@derive(http.Api)` operation, or by
+/// Rules name endpoints as `garlic.authz` rules do: by the `@derive(http.Api)` operation, or by
 /// a route group, which covers every endpoint at or below a path on segment boundaries. A rule
 /// naming an operation or group the API doesn't have refuses to start.
-namespace plasma.harden
+namespace garlic.harden
 
 /// What a rate-limit policy counts requests by.
 @derive(Copy, Eq, Show)
@@ -66,7 +66,7 @@ pub struct RateLimitOptions {
 }
 
 /// Where rate-limit counters live. Provide one store for the whole process, around
-/// `plasma.host.serve_parallel`, so every server thread counts against the same limits.
+/// `garlic.host.serve_parallel`, so every server thread counts against the same limits.
 pub shareable service RateLimitStore {
     /// Takes one permit from `key`'s bucket under `policy` at `now_ns`. Answers `0` when it was
     /// there, or how many nanoseconds until it will be.
@@ -104,9 +104,9 @@ pub layer RateLimitStore.Memory(options: RateLimitOptions): RateLimitStore fails
 /// left. `Retry-After` is the whole seconds until that policy admits the request again,
 /// rounded up, so a client that waits that long gets through unless it sent something else
 /// meanwhile. Answers from the request head, before the body is read. Provide it after
-/// `plasma.authz.Authorize` and inside [[Cors]], so browsers can read the `429`. Refuses to
+/// `garlic.authz.Authorize` and inside [[Cors]], so browsers can read the `429`. Refuses to
 /// start when the store lacks one of the policies.
-pub layer RateLimit(contract: http.ApiContract, options: RateLimitOptions): http.Exchange needs { http.Exchange, RateLimitStore, ClientInfo, plasma.auth.Authenticator, std.sys.Clock } fails { ConfigError } {
+pub layer RateLimit(contract: http.ApiContract, options: RateLimitOptions): http.Exchange needs { http.Exchange, RateLimitStore, ClientInfo, garlic.auth.Authenticator, std.sys.Clock } fails { ConfigError } {
     let plan: LimitPlan = limit_plan(contract, options)?
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -228,9 +228,9 @@ priv fn interval_ns(p: RateLimitPolicy) -> u64 {
 }
 
 /// The bucket `req` counts against under `p`.
-priv fn partition_key(p: RateLimitPolicy, req: http.Request) -> str needs { ClientInfo, plasma.auth.Authenticator } {
+priv fn partition_key(p: RateLimitPolicy, req: http.Request) -> str needs { ClientInfo, garlic.auth.Authenticator } {
     if p.partition is .Principal {
-        if plasma.auth.Authenticator.authenticate(req) is .Success(user) { return "p:${user.scheme}:${user.subject}" }
+        if garlic.auth.Authenticator.authenticate(req) is .Success(user) { return "p:${user.scheme}:${user.subject}" }
     }
     "a:${address_partition(ClientInfo.of(req).address)}"
 }

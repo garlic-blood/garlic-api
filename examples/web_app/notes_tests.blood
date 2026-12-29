@@ -11,7 +11,7 @@ priv fn post_note(text: str, site: str, origin: str) -> http.TestReq {
 }
 
 test "the home page renders the form and the counter island the browser resumes" {
-    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+    provide { NoteStore.Memory, garlic.validation.Messages.English, garlic.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let res: http.TestRes = srv.get("/")
         assert res.status == 200 && res.content_type() == .Some("text/html; charset=utf-8")
@@ -25,7 +25,7 @@ test "the home page renders the form and the counter island the browser resumes"
 }
 
 test "a note posted from the site is stored, escaped on the page and listed by the API" {
-    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+    provide { NoteStore.Memory, garlic.validation.Messages.English, garlic.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         let posted: http.TestRes = srv.call(post_note("Buy+%3Cb%3Emilk%3C%2Fb%3E", "same-origin", ORIGIN))
         assert posted.status == 303 && posted.header("Location") == .Some("/")
@@ -36,7 +36,7 @@ test "a note posted from the site is stored, escaped on the page and listed by t
 }
 
 test "posts from another site are refused and invalid notes show the page again with the error" {
-    provide { NoteStore.Memory, plasma.validation.Messages.English, plasma.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
+    provide { NoteStore.Memory, garlic.validation.Messages.English, garlic.web.Assets.None, SiteLive(ORIGIN), Site.Http.App, http.Exchange.FromApp } {
         let srv: http.TestServer = http.TestServer.new()?
         assert srv.call(post_note("spam", "cross-site", "https://evil.example")).status == 403
         assert srv.call(post_note("spam", "same-origin", "https://evil.example")).status == 403

@@ -1,22 +1,22 @@
-namespace plasma.validation
+namespace garlic.validation
 
 /// A to-do to create.
 @derive(std.Json, Validate)
 pub struct Draft {
     /// What to do.
-    @plasma.validation.Validate(required: true, max_length: 10)
+    @garlic.validation.Validate(required: true, max_length: 10)
     pub title: str = "",
-    @plasma.validation.Validate(max_items: 2, items_required: true, items_max_length: 3)
+    @garlic.validation.Validate(max_items: 2, items_required: true, items_max_length: 3)
     pub tags: Vec<str> = [],
-    @plasma.validation.Validate(url: true)
+    @garlic.validation.Validate(url: true)
     pub link: str = "",
-    @plasma.validation.Validate(email: true)
+    @garlic.validation.Validate(email: true)
     pub owner: Option<str> = .None,
-    @plasma.validation.Validate(min: 1, max: 5)
+    @garlic.validation.Validate(min: 1, max: 5)
     pub priority: i64 = 3,
-    @plasma.validation.Validate(one_of: "low|high")
+    @garlic.validation.Validate(one_of: "low|high")
     pub level: str = "low",
-    @plasma.validation.Validate(required: true)
+    @garlic.validation.Validate(required: true)
     pub due: Option<str> = .None,
 }
 
@@ -56,17 +56,17 @@ test "the JSON Schema states the same rules" {
 
 @derive(std.Json, Validate)
 pub struct Address {
-    @plasma.validation.Validate(required: true)
+    @garlic.validation.Validate(required: true)
     pub city: str = "",
-    @plasma.validation.Validate(max_length: 5)
+    @garlic.validation.Validate(max_length: 5)
     pub zip: str = "",
 }
 
 @derive(std.Json, Validate)
 pub struct Line {
-    @plasma.validation.Validate(required: true)
+    @garlic.validation.Validate(required: true)
     pub sku: str = "",
-    @plasma.validation.Validate(min: 1, max: 99)
+    @garlic.validation.Validate(min: 1, max: 99)
     pub qty: i64 = 1,
 }
 
@@ -78,7 +78,7 @@ pub struct Note {
 
 @derive(std.Json, Validate)
 pub struct Order {
-    @plasma.validation.Validate(required: true)
+    @garlic.validation.Validate(required: true)
     pub name: str = "",
     pub address: Address = Address {},
     pub billing: Option<Address> = .None,

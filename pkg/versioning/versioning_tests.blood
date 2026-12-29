@@ -1,4 +1,4 @@
-namespace plasma.versioning
+namespace garlic.versioning
 
 @derive(http.Api)
 @http.Api(prefix: "/api")
@@ -126,9 +126,9 @@ test "each version gets a document with only its routes and its rules" {
     let all: http.ApiContract = Items.Http.contract()
     let opts: VersioningOptions = options()
     // A rule for an operation only version 2 has doesn't stop version 1's document.
-    let rules: plasma.authz.AuthorizationOptions = plasma.authz.AuthorizationOptions { rules: [plasma.authz.EndpointRule { operation: "list_v2", anonymous: true }] }
-    let v1: std.json.Value = std.json.Value.parse(document(all, opts.versions[0], [], plasma.openapi.Options { authorization: .Some(rules.clone()) })?)?
-    let v2: std.json.Value = std.json.Value.parse(document(all, opts.versions[1], [], plasma.openapi.Options { version: .V3_1, authorization: .Some(rules) })?)?
+    let rules: garlic.authz.AuthorizationOptions = garlic.authz.AuthorizationOptions { rules: [garlic.authz.EndpointRule { operation: "list_v2", anonymous: true }] }
+    let v1: std.json.Value = std.json.Value.parse(document(all, opts.versions[0], [], garlic.openapi.Options { authorization: .Some(rules.clone()) })?)?
+    let v2: std.json.Value = std.json.Value.parse(document(all, opts.versions[1], [], garlic.openapi.Options { version: .V3_1, authorization: .Some(rules) })?)?
     let v1_paths: std.json.Value = v1.get("paths")?
     assert (try v1_paths.get("/api/items")).is_ok() && (try v1_paths.get("/api/v2/items")).is_err()
     assert v1.get("info")?.get("version")?.as_str() == .Some("1")

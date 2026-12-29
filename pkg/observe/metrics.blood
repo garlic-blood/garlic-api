@@ -1,7 +1,7 @@
 /// Request metrics: [[RequestMetrics]] times every request into [[HttpMetrics]], and
 /// [[ServeMetrics]] answers a Prometheus scrape, like the OpenTelemetry ASP.NET Core
 /// instrumentation with `MapPrometheusScrapingEndpoint`. Built on the `metrics` package.
-namespace plasma.observe
+namespace garlic.observe
 
 /// Where request metrics are kept, for the whole process.
 pub struct HttpMetricsOptions {
@@ -15,7 +15,7 @@ pub struct HttpMetricsOptions {
 pub const REQUEST_DURATION: str = "http_server_request_duration_seconds"
 
 /// Request durations and their export. Provide one for the whole process, around
-/// `plasma.host.serve_parallel`, so every server thread records into the same histogram.
+/// `garlic.host.serve_parallel`, so every server thread records into the same histogram.
 pub shareable service HttpMetrics {
     /// Records one request that took `seconds`. `route` is the pattern it matched, or `""`;
     /// `status` is `0` for an aborted request.
@@ -54,7 +54,7 @@ pub layer HttpMetrics.Memory(options: HttpMetricsOptions): HttpMetrics fails { m
 /// Times every request from when its head arrived until its answer is ready, and records it in
 /// [[HttpMetrics]] under its method, route pattern and status. Unmatched paths share the empty
 /// route, so scanners can't add series. Provide it outside every layer that answers early, such
-/// as `plasma.authz.Authorize` and the rate limits, so their refusals count too, and inside
+/// as `garlic.authz.Authorize` and the rate limits, so their refusals count too, and inside
 /// `RequestLog`. A streamed answer counts when it starts.
 pub layer RequestMetrics: http.Exchange needs { http.Exchange, HttpMetrics, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -98,7 +98,7 @@ priv fn record_request(meta: http.RequestMeta, req: http.Request, status: u16) n
 
 /// [[HttpMetrics]] as a Prometheus text answer, for an endpoint that serves the metrics. Declare
 /// that endpoint in the API, such as `@http.get(path: "/admin/metrics")` with a policy, and
-/// `plasma.authz.Authorize` guards it like any other, the way
+/// `garlic.authz.Authorize` guards it like any other, the way
 /// `MapPrometheusScrapingEndpoint().RequireAuthorization()` does in .NET.
 pub fn metrics_response() -> http.Response needs { HttpMetrics } {
     http.Response.text(200, HttpMetrics.export())
@@ -107,7 +107,7 @@ pub fn metrics_response() -> http.Response needs { HttpMetrics } {
 }
 
 /// Answers `GET` and `HEAD` on `path`, such as `/metrics`, with [[metrics_response]], from the
-/// request head. It's open to anyone who reaches the server: `plasma.authz.Authorize` only
+/// request head. It's open to anyone who reaches the server: `garlic.authz.Authorize` only
 /// guards the API's routes, and passes other paths on, wherever this layer sits. Serve it on a
 /// port that isn't public, or serve [[metrics_response]] from an endpoint with a policy instead.
 /// Provide it outside [[RequestMetrics]] so scrapes aren't counted.

@@ -1,8 +1,8 @@
-/// What a deployment changes in [[ApiOptions]] without code, read with `plasma.config`.
-namespace plasma.stack
+/// What a deployment changes in [[ApiOptions]] without code, read with `garlic.config`.
+namespace garlic.stack
 
 /// Settings a deployment may change in [[ApiOptions]], such as the hosts it answers for, the
-/// browser origins it allows and its rate limits, read with `plasma.config.load_valid`. Every
+/// browser origins it allows and its rate limits, read with `garlic.config.load_valid`. Every
 /// field is optional, and [[ApiSettings.apply]] changes only what is set, so the app's code
 /// still decides everything else. Under a section `api`, as environment variables with the
 /// prefix `APP_`:
@@ -11,17 +11,17 @@ namespace plasma.stack
 ///     APP_API__CORS_ORIGINS=https://app.example.com,https://admin.example.com
 ///     APP_API__RATE_LIMITS__0__POLICY=writes
 ///     APP_API__RATE_LIMITS__0__PERMITS=50
-@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+@derive(std.Json, std.JsonSchema, garlic.validation.Validate)
 pub struct ApiSettings {
     /// The `Host` values answered, replacing [[ApiOptions]]' `hosts`.
-    @plasma.validation.Validate(min_items: 1, items_required: true)
+    @garlic.validation.Validate(min_items: 1, items_required: true)
     pub hosts: Option<Vec<str>> = .None,
     /// Redirects plain-http requests to https, for a server behind a TLS proxy.
     pub https_redirect: Option<bool> = .None,
     /// The timeout of endpoints no rule covers, in milliseconds. `0` for none.
     pub timeout_ms: Option<u64> = .None,
     /// The browser origins every CORS policy allows, replacing the app's.
-    @plasma.validation.Validate(items_required: true)
+    @garlic.validation.Validate(items_required: true)
     pub cors_origins: Option<Vec<str>> = .None,
     /// Changes to the app's rate-limit policies, by name.
     pub rate_limits: Vec<RateLimitSetting> = [],
@@ -32,15 +32,15 @@ pub struct ApiSettings {
     pub compress_min_bytes: Option<u64> = .None,
     /// How often, in milliseconds, the server wakes with nothing to read, which is how soon an
     /// event stream sends what's new.
-    @plasma.validation.Validate(min: 1, max: 60000)
+    @garlic.validation.Validate(min: 1, max: 60000)
     pub tick_ms: Option<u64> = .None,
 }
 
 /// A change to one of the app's rate-limit policies.
-@derive(std.Json, std.JsonSchema, plasma.validation.Validate)
+@derive(std.Json, std.JsonSchema, garlic.validation.Validate)
 pub struct RateLimitSetting {
     /// The policy's name, such as `writes`.
-    @plasma.validation.Validate(required: true)
+    @garlic.validation.Validate(required: true)
     pub policy: str,
     /// Requests allowed per window.
     pub permits: Option<u64> = .None,

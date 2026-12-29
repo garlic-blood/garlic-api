@@ -1,52 +1,52 @@
-/// `@derive(plasma.authz.Authorization)`: authorization rules written as attributes on a
+/// `@derive(garlic.authz.Authorization)`: authorization rules written as attributes on a
 /// `@derive(http.Api)` service, with policies named by type, so a misspelled policy or a rule
 /// on an operation that doesn't exist is a compile error rather than a failure at startup:
 ///
-///     @derive(http.Api, plasma.authz.Authorization)
+///     @derive(http.Api, garlic.authz.Authorization)
 ///     @http.Api(prefix: "/api")
 ///     pub service Todos {
 ///         @http.get(path: "/health")
-///         @plasma.authz.anonymous
+///         @garlic.authz.anonymous
 ///         fn health() -> str
 ///
 ///         @http.post(path: "/todos")
-///         @plasma.authz.require(policy: TodosWrite)
+///         @garlic.authz.require(policy: TodosWrite)
 ///         fn create(input: NewTodo) -> Todo
 ///     }
 ///
-/// The deriver emits `fn {T}.authorization() -> plasma.authz.AuthorizationOptions` holding each
-/// policy once and a rule per attribute. Pass it to `plasma.authz.Authorize`, adding policies and
+/// The deriver emits `fn {T}.authorization() -> garlic.authz.AuthorizationOptions` holding each
+/// policy once and a rule per attribute. Pass it to `garlic.authz.Authorize`, adding policies and
 /// rules that come from configuration to its fields first if there are any.
 ///
-/// `@plasma.authz.require(policy: P)` goes on an operation, or on the service to cover each of
+/// `@garlic.authz.require(policy: P)` goes on an operation, or on the service to cover each of
 /// its own operations (not those of services it mounts). With both, the caller needs both
-/// policies; for more, write one policy type that combines them. `@plasma.authz.anonymous`
+/// policies; for more, write one policy type that combines them. `@garlic.authz.anonymous`
 /// opens one operation, even when its service requires a policy.
-namespace plasma.authz
+namespace garlic.authz
 
-/// A policy declared as a type, which `@plasma.authz.require(policy: P)` names:
+/// A policy declared as a type, which `@garlic.authz.require(policy: P)` names:
 ///
 ///     /// Writing needs the `todos:write` scope.
 ///     @derive(Copy)
 ///     pub struct TodosWrite {}
 ///
-///     impl plasma.authz.PolicyType for TodosWrite {
-///         fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
+///     impl garlic.authz.PolicyType for TodosWrite {
+///         fn policy() -> garlic.authz.Policy { garlic.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
 ///     }
 pub trait PolicyType {
     fn policy() -> Policy
 }
 
-/// Operation or service attribute for [[Authorization]]: `@plasma.authz.require(policy: P)`,
+/// Operation or service attribute for [[Authorization]]: `@garlic.authz.require(policy: P)`,
 /// .NET's `[Authorize(Policy = ...)]`. `P` is a [[PolicyType]].
 pub trait require {}
 
-/// Operation attribute for [[Authorization]]: `@plasma.authz.anonymous`, .NET's
+/// Operation attribute for [[Authorization]]: `@garlic.authz.anonymous`, .NET's
 /// `[AllowAnonymous]`.
 pub trait anonymous {}
 
 /// Derive it next to `http.Api` to emit `fn {T}.authorization()`.
-@deriver(plasma.authz.derive_authorization, outputs: ["fn {T}.authorization"], uses: [require, anonymous, AuthorizationOptions, plasma.authz.policy_of, plasma.authz.derived_options, plasma.authz.derived_require, plasma.authz.derived_anonymous])
+@deriver(garlic.authz.derive_authorization, outputs: ["fn {T}.authorization"], uses: [require, anonymous, AuthorizationOptions, garlic.authz.policy_of, garlic.authz.derived_options, garlic.authz.derived_require, garlic.authz.derived_anonymous])
 pub trait Authorization {}
 
 /// The policy `P` stands for. Generated code calls it.
@@ -84,21 +84,21 @@ pub fn derive_authorization(s: std.meta.Schema) -> std.meta.DerivePlan {
 priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info: std.meta.DefInfo = std.meta.def_info(s, s.target)
     let std.meta.DefShape.Service { ops, attrs, .. } = info.shape else {
-        fail refuse("", "derive plasma.authz.Authorization on a service that also derives http.Api")
+        fail refuse("", "derive garlic.authz.Authorization on a service that also derives http.Api")
     }
     let b: std.meta.Builder = std.meta.builder(s)
-    let start: std.meta.Def = std.meta.declared_use(s, "plasma.authz.derived_options")?
-    let add_require: std.meta.Def = std.meta.declared_use(s, "plasma.authz.derived_require")?
-    let add_anonymous: std.meta.Def = std.meta.declared_use(s, "plasma.authz.derived_anonymous")?
-    let policy_of: std.meta.Def = std.meta.declared_use(s, "plasma.authz.policy_of")?
+    let start: std.meta.Def = std.meta.declared_use(s, "garlic.authz.derived_options")?
+    let add_require: std.meta.Def = std.meta.declared_use(s, "garlic.authz.derived_require")?
+    let add_anonymous: std.meta.Def = std.meta.declared_use(s, "garlic.authz.derived_anonymous")?
+    let policy_of: std.meta.Def = std.meta.declared_use(s, "garlic.authz.policy_of")?
 
     let shared: Vec<std.meta.Def> = []
     for a in attrs {
         let path: str = std.meta.def_info(s, a.by).path.clone()
-        if path == "plasma.authz.require" {
+        if path == "garlic.authz.require" {
             shared.push(policy_arg(s, info.name, a)?)
-        } else if path == "plasma.authz.anonymous" {
-            fail refuse("", "`@plasma.authz.anonymous` goes on operations; on the service, leave out `@plasma.authz.require` instead")
+        } else if path == "garlic.authz.anonymous" {
+            fail refuse("", "`@garlic.authz.anonymous` goes on operations; on the service, leave out `@garlic.authz.require` instead")
         }
     }
 
@@ -111,10 +111,10 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
         let mount: bool = false
         for a in op.attrs {
             let path: str = std.meta.def_info(s, a.by).path.clone()
-            if path == "plasma.authz.require" {
+            if path == "garlic.authz.require" {
                 policies.push(policy_arg(s, name, a)?)
-            } else if path == "plasma.authz.anonymous" {
-                if !a.args.is_empty() { fail refuse(name, "`@plasma.authz.anonymous` takes no arguments") }
+            } else if path == "garlic.authz.anonymous" {
+                if !a.args.is_empty() { fail refuse(name, "`@garlic.authz.anonymous` takes no arguments") }
                 open = true
             } else if path == "http.mount" {
                 mount = true
@@ -128,8 +128,8 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
             if open || !policies.is_empty() { fail refuse(name, "put authorization attributes on the mounted service's operations") }
             continue
         }
-        if open && !policies.is_empty() { fail refuse(name, "an operation can't be both `@plasma.authz.anonymous` and `@plasma.authz.require`") }
-        if public && !policies.is_empty() { fail refuse(name, "`public: true` lets anyone call `$name`, so `@plasma.authz.require` would never apply") }
+        if open && !policies.is_empty() { fail refuse(name, "an operation can't be both `@garlic.authz.anonymous` and `@garlic.authz.require`") }
+        if public && !policies.is_empty() { fail refuse(name, "`public: true` lets anyone call `$name`, so `@garlic.authz.require` would never apply") }
         if open {
             options = quote { $add_anonymous($options, $name) }
             continue
@@ -142,23 +142,23 @@ priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refuse
         }
     }
 
-    let ret: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "plasma.authz.AuthorizationOptions")?)
+    let ret: std.meta.Ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "garlic.authz.AuthorizationOptions")?)
     std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items: [
         std.meta.Item.Fn { name: "${info.name}.authorization", params: [], return_type: ret, needs: [], overflow: std.meta.OverflowMode.Default, body: options },
     ] }
 }
 
-/// The policy type `@plasma.authz.require(policy: P)` names.
+/// The policy type `@garlic.authz.require(policy: P)` names.
 priv fn policy_arg(s: std.meta.Schema, at: str, a: std.meta.Attr) -> std.meta.Def fails { std.meta.Refused } {
-    if a.args.len() != 1 { fail refuse(at, "write `@plasma.authz.require(policy: P)` with one policy type, which can combine several requirements") }
+    if a.args.len() != 1 { fail refuse(at, "write `@garlic.authz.require(policy: P)` with one policy type, which can combine several requirements") }
     let arg: std.meta.AttrArg = a.args[0]
     if arg.key != "policy" {
         // A bare name arrives as a flag the compiler never resolved, so a typo would pass.
-        fail refuse(at, "write `@plasma.authz.require(policy: ${arg.key})` so the compiler checks that the policy exists")
+        fail refuse(at, "write `@garlic.authz.require(policy: ${arg.key})` so the compiler checks that the policy exists")
     }
-    let .Fn { def } = arg.value else { fail refuse(at, "`policy:` names a type that implements plasma.authz.PolicyType") }
+    let .Fn { def } = arg.value else { fail refuse(at, "`policy:` names a type that implements garlic.authz.PolicyType") }
     match std.meta.def_info(s, def).shape {
         .Struct { .. } | .Enum { .. } => def,
-        _ => fail refuse(at, "`policy:` names a type that implements plasma.authz.PolicyType"),
+        _ => fail refuse(at, "`policy:` names a type that implements garlic.authz.PolicyType"),
     }
 }

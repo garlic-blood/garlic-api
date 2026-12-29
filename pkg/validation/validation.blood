@@ -2,12 +2,12 @@
 ///
 /// A type implements [[Validate]] by recording [[Rule]] violations into [[Errors]], the way .NET
 /// types carry `[Required]`, `[StringLength]` or `[Range]` attributes. A handler runs
-/// `plasma.validation.validate(input)?` first: when anything is wrong it fails with a `400` RFC 9457
+/// `garlic.validation.validate(input)?` first: when anything is wrong it fails with a `400` RFC 9457
 /// response whose `errors` member maps each field to its messages, the shape of .NET's
 /// `HttpValidationProblemDetails`. Messages come from the [[Messages]] service, so an app
 /// localizes them by providing its own layer, and rules that need services (a database lookup,
 /// like .NET 11's async validators) add to the same [[Errors]] from the handler.
-namespace plasma.validation
+namespace garlic.validation
 
 /// One validation rule a value broke. [[Messages]] turns it into text.
 @derive(Eq, Show)
@@ -48,16 +48,16 @@ pub struct Errors {
 /// A type that checks itself. Implementations only record violations; they don't fail.
 /// Derive it to write the rules as field attributes; see `derive.blood`.
 @deriver(
-    plasma.validation.derive_validate,
-    attrs: plasma.validation.ValidateAttrs,
-    outputs: ["default", "fn {T}.json_schema", "impl plasma.validation.Validated for {T}"],
-    uses: [plasma.validation.internal.check, plasma.validation.internal.check_text, plasma.validation.internal.check_text_option, plasma.validation.Errors.nested, plasma.validation.Errors.nested_option, plasma.validation.Errors.each, plasma.validation.Validated],
+    garlic.validation.derive_validate,
+    attrs: garlic.validation.ValidateAttrs,
+    outputs: ["default", "fn {T}.json_schema", "impl garlic.validation.Validated for {T}"],
+    uses: [garlic.validation.internal.check, garlic.validation.internal.check_text, garlic.validation.internal.check_text_option, garlic.validation.Errors.nested, garlic.validation.Errors.nested_option, garlic.validation.Errors.each, garlic.validation.Validated],
 )
 pub trait Validate {
     fn validate(value: Self, mut errors: Errors)
 }
 
-/// A value whose JSON form hides its text, such as `plasma.config.Secret`. `@derive(Validate)`
+/// A value whose JSON form hides its text, such as `garlic.config.Secret`. `@derive(Validate)`
 /// checks a field of this kind by its text, which only the check sees.
 pub trait Text {
     fn text(value: Self) -> str
@@ -68,16 +68,16 @@ pub trait Text {
 /// `T` provided before it, so a handler never sees an input that breaks its rules, as .NET's
 /// `AddValidation()` runs before the endpoint:
 ///
-///     @derive(http.Api, plasma.validation.Validated)
+///     @derive(http.Api, garlic.validation.Validated)
 ///     pub service Todos { fn create(input: NewTodo) -> Todo fails { http.Answered } }
 ///
 ///     provide { TodosLive, Todos.Validated, Todos.Http.App } { ... }
 ///
 /// `@derive(Validate)` on a struct also makes it `Validated`. A type that implements [[Validate]]
-/// by hand adds `impl plasma.validation.Validated for T {}`, or the layer passes it unchecked.
+/// by hand adds `impl garlic.validation.Validated for T {}`, or the layer passes it unchecked.
 /// An operation with a validated parameter must declare `fails { http.Answered }`, which carries
 /// the `400`.
-@deriver(plasma.validation.derive_validated, outputs: ["layer {T}.Validated"], uses: [plasma.validation.validate, plasma.validation.Messages, http.Answered])
+@deriver(garlic.validation.derive_validated, outputs: ["layer {T}.Validated"], uses: [garlic.validation.validate, garlic.validation.Messages, http.Answered])
 pub trait Validated {}
 
 /// No violations, at the root path.

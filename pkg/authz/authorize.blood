@@ -2,17 +2,17 @@
 /// rules that attach them to endpoints or route groups (`RequireAuthorization`,
 /// `AllowAnonymous`), and a fallback policy for every endpoint no rule names.
 ///
-/// In code, declare the rules on the service with `@derive(plasma.authz.Authorization)` and
-/// `@plasma.authz.require(policy: P)`, where `P` is a [[PolicyType]], so a misspelled policy or
+/// In code, declare the rules on the service with `@derive(garlic.authz.Authorization)` and
+/// `@garlic.authz.require(policy: P)`, where `P` is a [[PolicyType]], so a misspelled policy or
 /// operation doesn't compile. [[AuthorizationOptions]] carries the same rules as values, for
 /// policies that come from configuration.
 ///
 /// The fallback requires an authenticated caller, so an endpoint is protected unless it opts
-/// out with `@http.get(path: ..., public: true)` or `@plasma.authz.anonymous`: forgetting to
+/// out with `@http.get(path: ..., public: true)` or `@garlic.authz.anonymous`: forgetting to
 /// protect a new endpoint fails closed. [[Authorize]] enforces all of it as `http.Exchange`
 /// middleware that answers before the request body is read, and hands the caller it
 /// authenticated to the app through [[Caller]].
-namespace plasma.authz
+namespace garlic.authz
 
 /// A named set of requirements, like a .NET authorization policy. Every requirement must hold.
 @derive(Eq, Show)
@@ -25,7 +25,7 @@ pub struct Policy {
     /// For each claim, the caller needs one of its values (`RequireClaim`). An empty value list
     /// only requires the claim to be present.
     pub claims: Vec<(str, Vec<str>)> = [],
-    /// The `plasma.auth.Authenticator` schemes the caller may come from, by name
+    /// The `garlic.auth.Authenticator` schemes the caller may come from, by name
     /// (`AuthenticationSchemes`). Empty accepts every scheme.
     pub schemes: Vec<str> = [],
 }
@@ -55,7 +55,7 @@ pub fn Policy.require_claim(move p: Policy, name: str, values: [str]) -> Policy 
 }
 
 /// `p` accepting callers only from `schemes` (`AddAuthenticationSchemes`). [[Authorize]]
-/// refuses to start when one isn't a scheme of `plasma.auth.Authenticator`.
+/// refuses to start when one isn't a scheme of `garlic.auth.Authenticator`.
 pub fn Policy.accept_schemes(move p: Policy, schemes: [str]) -> Policy {
     for s in schemes {
         if !p.schemes.contains(s) { p.schemes.push(s.clone()) }
@@ -64,18 +64,18 @@ pub fn Policy.accept_schemes(move p: Policy, schemes: [str]) -> Policy {
 }
 
 /// Whether `user` meets every requirement of `p`.
-pub fn Policy.allows(p: Policy, user: plasma.core.Principal) -> bool {
+pub fn Policy.allows(p: Policy, user: garlic.core.Principal) -> bool {
     meets_roles_and_claims(p, user) && has_scopes(p, user)
 }
 
-priv fn has_scopes(p: Policy, user: plasma.core.Principal) -> bool {
+priv fn has_scopes(p: Policy, user: garlic.core.Principal) -> bool {
     for s in p.scopes {
         if !user.has_scope(s) { return false }
     }
     true
 }
 
-priv fn meets_roles_and_claims(p: Policy, user: plasma.core.Principal) -> bool {
+priv fn meets_roles_and_claims(p: Policy, user: garlic.core.Principal) -> bool {
     if !p.roles.is_empty() {
         let any: bool = false
         for r in p.roles {
@@ -110,7 +110,7 @@ pub struct EndpointRule {
 }
 
 /// `.RequireAuthorization(policy)` on the endpoint for `operation`, for rules read from
-/// configuration. In code, write `@plasma.authz.require(policy: P)` on the operation.
+/// configuration. In code, write `@garlic.authz.require(policy: P)` on the operation.
 pub fn require_operation(operation: str, policy: str) -> EndpointRule {
     EndpointRule { operation: operation.clone(), policy: policy.clone() }
 }
@@ -121,7 +121,7 @@ pub fn require_group(group: str, policy: str) -> EndpointRule {
 }
 
 /// `.AllowAnonymous()` on the endpoint for `operation`, for rules read from configuration. In
-/// code, write `@plasma.authz.anonymous` on the operation, or `public: true` on its route.
+/// code, write `@garlic.authz.anonymous` on the operation, or `public: true` on its route.
 pub fn allow_anonymous(operation: str) -> EndpointRule {
     EndpointRule { operation: operation.clone(), anonymous: true }
 }
@@ -424,9 +424,9 @@ pub enum Decision {
 }
 
 /// The decision for a caller authenticated as `auth` on an endpoint requiring `need`.
-pub fn decide(need: Requirement, auth: plasma.auth.AuthResult) -> Decision {
+pub fn decide(need: Requirement, auth: garlic.auth.AuthResult) -> Decision {
     if need is .Anonymous { return .Allow }
-    let user: plasma.core.Principal = match auth {
+    let user: garlic.core.Principal = match auth {
         .Success(p) => p,
         .NoResult => return .Challenge { failed: false },
         .Failure { .. } => return .Challenge { failed: true },
@@ -463,29 +463,29 @@ priv fn scopes_of(need: Requirement) -> Vec<str> {
 /// introspection or key fetching, and could refuse a token that expired in between:
 ///
 ///     fn handle(mut req: http.Request) -> http.Response {
-///         let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
+///         let caller: Option<garlic.core.Principal> = garlic.authz.Caller.find()
+///         provide { garlic.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
 ///     }
 ///
 /// Provide [[Caller.Slot]] once, next to the app's other services.
 pub service Caller {
     /// The caller, or `.None` on endpoints anonymous callers may reach, where [[Authorize]]
     /// doesn't authenticate.
-    fn find() -> Option<plasma.core.Principal>
+    fn find() -> Option<garlic.core.Principal>
     /// Sets the caller of the request about to be handled. [[Authorize]] calls it.
-    fn set(caller: Option<plasma.core.Principal>)
+    fn set(caller: Option<garlic.core.Principal>)
 }
 
 /// Holds the caller of the request being handled.
 pub layer Caller.Slot: Caller {
-    let current: std.sync.Mutex<Option<plasma.core.Principal>> = std.sync.Mutex.new(.None)
+    let current: std.sync.Mutex<Option<garlic.core.Principal>> = std.sync.Mutex.new(.None)
 
-    fn find() -> Option<plasma.core.Principal> {
-        std.sync.Mutex.with<Option<plasma.core.Principal>, Option<plasma.core.Principal>>(current, |mut c: Option<plasma.core.Principal>| -> Option<plasma.core.Principal> { c.clone() })
+    fn find() -> Option<garlic.core.Principal> {
+        std.sync.Mutex.with<Option<garlic.core.Principal>, Option<garlic.core.Principal>>(current, |mut c: Option<garlic.core.Principal>| -> Option<garlic.core.Principal> { c.clone() })
     }
 
-    fn set(caller: Option<plasma.core.Principal>) {
-        std.sync.Mutex.with<Option<plasma.core.Principal>, ()>(current, |mut c: Option<plasma.core.Principal>| { c = caller.clone() })
+    fn set(caller: Option<garlic.core.Principal>) {
+        std.sync.Mutex.with<Option<garlic.core.Principal>, ()>(current, |mut c: Option<garlic.core.Principal>| { c = caller.clone() })
     }
 }
 
@@ -521,30 +521,30 @@ priv const MAX_PENDING: u64 = 4096
 ///
 /// A `403` for missing scopes carries `WWW-Authenticate: Bearer error="insufficient_scope"`
 /// with the scopes the endpoint requires (RFC 6750), when the caller sent a bearer token.
-pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): http.Exchange needs { http.Exchange, plasma.auth.Authenticator, Caller } fails { ConfigError } {
+pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): http.Exchange needs { http.Exchange, garlic.auth.Authenticator, Caller } fails { ConfigError } {
     let plan: Plan = Plan.compile(contract, options)?
     let router: http.Router = served_routes()?
     let routes: RouteIndex = Plan.index(plan, router)?
     let _known: () = check_schemes(plan)?
-    let pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>> = std.sync.Mutex.new(Map.new())
+    let pending: std.sync.Mutex<Map<Flight, Option<garlic.core.Principal>>> = std.sync.Mutex.new(Map.new())
     let parked: std.cell.Cell<Parked> = std.cell.Cell.new(Parked {})
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         let flight: Flight = Flight { conn: meta.conn_id.raw(), request: meta.request_id }
-        let caller: Option<plasma.core.Principal> = .None
+        let caller: Option<garlic.core.Principal> = .None
         if meta.match_status == 200 {
             let need: Requirement = routes.requirement(meta.route_id)
             if !(need is .Anonymous) {
                 let accepted: Vec<str> = routes.schemes(meta.route_id)
-                let auth: plasma.auth.AuthResult = plasma.auth.accepted_result(plasma.auth.Authenticator.authenticate(req), accepted)
+                let auth: garlic.auth.AuthResult = garlic.auth.accepted_result(garlic.auth.Authenticator.authenticate(req), accepted)
                 match decide(need, auth) {
                     .Allow => if auth is .Success(p) { caller = .Some(p) },
                     .Challenge { .. } => {
                         let failed: str = if auth is .Failure { scheme, .. } { scheme.clone() } else { "" }
-                        return reply(pending, flight, move plasma.auth.unauthorized(accepted, failed))
+                        return reply(pending, flight, move garlic.auth.unauthorized(accepted, failed))
                     },
                     .Forbid { insufficient_scope } => {
-                        let bearer: bool = insufficient_scope && auth is .Success(p) && plasma.auth.is_bearer(p.scheme)
+                        let bearer: bool = insufficient_scope && auth is .Success(p) && garlic.auth.is_bearer(p.scheme)
                         return reply(pending, flight, move forbidden(need, bearer))
                     },
                 }
@@ -566,11 +566,11 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
         // Usually [[Caller]] already holds this request's caller, parked by its head.
         if parked.get() != (Parked { flight, held: true }) {
             unpark(pending, parked)
-            let taken: Option<Option<plasma.core.Principal>> = std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, Option<Option<plasma.core.Principal>>>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| -> Option<Option<plasma.core.Principal>> { m.remove(flight) })
-            let caller: Option<plasma.core.Principal> = match taken {
+            let taken: Option<Option<garlic.core.Principal>> = std.sync.Mutex.with<Map<Flight, Option<garlic.core.Principal>>, Option<Option<garlic.core.Principal>>>(pending, |mut m: Map<Flight, Option<garlic.core.Principal>>| -> Option<Option<garlic.core.Principal>> { m.remove(flight) })
+            let caller: Option<garlic.core.Principal> = match taken {
                 .Some(c) => c,
                 // Dropped past MAX_PENDING: the head was allowed, so only the caller is missing.
-                .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && plasma.auth.accepted_result(plasma.auth.Authenticator.authenticate(req), routes.schemes(meta.route_id)) is .Success(p) { .Some(p) } else { .None },
+                .None => if meta.match_status == 200 && !(routes.requirement(meta.route_id) is .Anonymous) && garlic.auth.accepted_result(garlic.auth.Authenticator.authenticate(req), routes.schemes(meta.route_id)) is .Success(p) { .Some(p) } else { .None },
             }
             Caller.set(caller)
         }
@@ -582,11 +582,11 @@ pub layer Authorize(contract: http.ApiContract, options: AuthorizationOptions): 
     ..
 }
 
-/// Fails when a policy in `plan` accepts a scheme `plasma.auth.Authenticator` doesn't have, or
+/// Fails when a policy in `plan` accepts a scheme `garlic.auth.Authenticator` doesn't have, or
 /// two of its schemes share a name.
-priv fn check_schemes(plan: Plan) needs { plasma.auth.Authenticator } fails { ConfigError } {
+priv fn check_schemes(plan: Plan) needs { garlic.auth.Authenticator } fails { ConfigError } {
     let names: Vec<str> = []
-    for s in plasma.auth.Authenticator.schemes() {
+    for s in garlic.auth.Authenticator.schemes() {
         if names.contains(s.name) { fail ConfigError { message: "two authentication schemes are named '${s.name}'" } }
         names.push(s.name.clone())
     }
@@ -604,25 +604,25 @@ priv fn served_routes() -> http.Router needs { http.Exchange } fails { ConfigErr
     }
 }
 
-priv fn reply(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight, move res: http.Response) -> http.ExchangeHeadVerdict {
+priv fn reply(pending: std.sync.Mutex<Map<Flight, Option<garlic.core.Principal>>>, flight: Flight, move res: http.Response) -> http.ExchangeHeadVerdict {
     forget(pending, flight)
     http.ExchangeHeadVerdict.Reply(move res)
 }
 
 /// Moves the caller parked in [[Caller]], if any, to `pending` until its handler runs.
-priv fn unpark(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, parked: std.cell.Cell<Parked>) needs { Caller } {
+priv fn unpark(pending: std.sync.Mutex<Map<Flight, Option<garlic.core.Principal>>>, parked: std.cell.Cell<Parked>) needs { Caller } {
     let p: Parked = parked.get()
     if !p.held { return }
-    let caller: Option<plasma.core.Principal> = Caller.find()
-    std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
+    let caller: Option<garlic.core.Principal> = Caller.find()
+    std.sync.Mutex.with<Map<Flight, Option<garlic.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<garlic.core.Principal>>| {
         if m.len() >= MAX_PENDING { m = Map.new() }
         m.insert(p.flight, caller.clone())
     })
     parked.set(Parked {})
 }
 
-priv fn forget(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>>>, flight: Flight) {
-    std.sync.Mutex.with<Map<Flight, Option<plasma.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<plasma.core.Principal>>| {
+priv fn forget(pending: std.sync.Mutex<Map<Flight, Option<garlic.core.Principal>>>, flight: Flight) {
+    std.sync.Mutex.with<Map<Flight, Option<garlic.core.Principal>>, ()>(pending, |mut m: Map<Flight, Option<garlic.core.Principal>>| {
         let _ = m.remove(flight)
     })
 }
@@ -630,7 +630,7 @@ priv fn forget(pending: std.sync.Mutex<Map<Flight, Option<plasma.core.Principal>
 /// A `403` problem, with an RFC 6750 `insufficient_scope` challenge naming `need`'s scopes when
 /// `insufficient_scope`.
 priv fn forbidden(need: Requirement, insufficient_scope: bool) -> http.Response {
-    let res: http.Response = plasma.results.forbidden()
+    let res: http.Response = garlic.results.forbidden()
     if !insufficient_scope { return res }
-    res.with_header("WWW-Authenticate", plasma.auth.bearer_challenge_value("insufficient_scope", "", scopes_of(need), ""))
+    res.with_header("WWW-Authenticate", garlic.auth.bearer_challenge_value("insufficient_scope", "", scopes_of(need), ""))
 }

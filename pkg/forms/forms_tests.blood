@@ -1,4 +1,4 @@
-namespace plasma.forms
+namespace garlic.forms
 
 priv const CT: str = "multipart/form-data; boundary=XyZ"
 

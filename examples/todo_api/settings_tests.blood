@@ -16,7 +16,7 @@ test "settings come from the environment, then flags, and change the stack's def
         // `serve PORT` beats the environment, and `--https-redirect` is a setting too.
         let s: Settings = load_settings(["serve", "9100", "--https-redirect", "--api.hosts=api.example.com"])?
         assert s.port == 9100 && s.jwt_secret.expose() == GOOD_SECRET && s.key.is_none()
-        let api: plasma.stack.ApiOptions = s.api.apply(api_options("", false), "api")?
+        let api: garlic.stack.ApiOptions = s.api.apply(api_options("", false), "api")?
         assert api.hosts == ["api.example.com"] && api.https_redirect.enabled
         assert api.cors.policies[0].config.allow_origins == ["https://app.example.com"]
         // Only the named policy changed, and only its permits.

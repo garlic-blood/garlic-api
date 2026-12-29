@@ -6,9 +6,9 @@
 /// the attacker learn the secret from response sizes (BREACH). .NET turns compression off for
 /// HTTPS by default for this reason. A JSON API that echoes request input next to tokens should
 /// leave such endpoints out with [[CompressionOptions.exclude_paths]], or not compress.
-namespace plasma.compress
+namespace garlic.compress
 
-/// A content coding plasma can produce.
+/// A content coding Garlic can produce.
 @derive(Copy, Eq, Show)
 pub enum Coding { Gzip, Deflate }
 
@@ -40,10 +40,10 @@ pub struct CompressionOptions {
 ///
 /// A compressed answer's strong `ETag` becomes weak (`W/"…"`), since its bytes differ from the
 /// uncompressed ones. A `304` to a client that accepts gzip or deflate gets the weak form too,
-/// so it matches the tag the client stored. `plasma.cache.ConditionalRequests` compares tags
+/// so it matches the tag the client stored. `garlic.cache.ConditionalRequests` compares tags
 /// weakly, so either form revalidates.
 ///
-/// Provide it outside `plasma.cache.OutputCache` and `ConditionalRequests` (later in the
+/// Provide it outside `garlic.cache.OutputCache` and `ConditionalRequests` (later in the
 /// `provide` list), so cached answers are kept uncompressed and compressed on the way out.
 pub layer ResponseCompression(options: CompressionOptions): http.Exchange needs { http.Exchange } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {

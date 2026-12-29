@@ -1,7 +1,7 @@
-/// `plasma.core`: the authenticated caller, shared by every plasma package and by the MCP SDK.
-/// It has no dependencies, so transport-free packages such as `mcp` can carry it.
+/// `garlic.core`: the authenticated caller, shared by every Garlic package and by the MCP SDK.
+/// It has no dependencies, so transport-free packages such as `garlic.mcp` can carry it.
 Package {
-    name: "plasma.core"
+    name: "garlic.core"
     version: "0.1.0"
     deps: []
 }

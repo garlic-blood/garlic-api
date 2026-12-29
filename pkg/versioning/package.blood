@@ -1,11 +1,11 @@
-/// `plasma.versioning`: API versions composed from contracts, read from the URL, a header, the
+/// `garlic.versioning`: API versions composed from contracts, read from the URL, a header, the
 /// query or the media type, with one OpenAPI document per version.
 Package {
-    name: "plasma.versioning"
+    name: "garlic.versioning"
     version: "0.1.0"
     deps: [
-        Dep { name: "plasma.authz", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "plasma.openapi", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "garlic.authz", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "garlic.openapi", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

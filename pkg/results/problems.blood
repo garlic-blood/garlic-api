@@ -1,6 +1,6 @@
 /// [[Problems]]: one place that shapes every error answer, .NET's `AddProblemDetails`
 /// with `CustomizeProblemDetails` and `UseStatusCodePages`.
-namespace plasma.results
+namespace garlic.results
 
 /// What [[Problems]] does to error answers.
 @derive(Copy)
@@ -31,7 +31,7 @@ pub layer ProblemExtensions.None: ProblemExtensions {
 /// Shapes every `4xx` and `5xx` answer, refusals from the request head included: problems get
 /// `instance`, `traceId` and the [[ProblemExtensions]] members, and bodiless or plain-text error
 /// answers become problems first. Members a problem already has, such as the `errors` of a
-/// validation problem, are kept. Provide it after `plasma.authz.Authorize` and the rate limits,
+/// validation problem, are kept. Provide it after `garlic.authz.Authorize` and the rate limits,
 /// so their refusals are shaped too.
 pub layer Problems(options: ProblemOptions): http.Exchange needs { http.Exchange, ProblemExtensions } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {

@@ -4,7 +4,7 @@
 ///     /tmp/bench-server 8300
 ///
 /// Each thread accepts its own connections on the port (`SO_REUSEPORT`) with its own copy of the
-/// app, as `mcp.http.serve_parallel` does. Nothing is written to stdout.
+/// app, as `garlic.mcp.http.serve_parallel` does. Nothing is written to stdout.
 namespace bench_server
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {

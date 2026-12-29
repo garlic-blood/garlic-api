@@ -1,4 +1,4 @@
-namespace plasma.authz
+namespace garlic.authz
 
 @derive(Copy)
 priv struct Editors {}
@@ -17,7 +17,7 @@ impl PolicyType for WriteScope {
 /// Every operation needs `Editors`, `publish` also `WriteScope`, and `preview` is open.
 @derive(http.Api, Authorization)
 @http.Api(prefix: "/docs")
-@plasma.authz.require(policy: Editors)
+@garlic.authz.require(policy: Editors)
 pub service AzDocs {
     @http.get(path: "/health", public: true)
     fn health() -> str
@@ -26,11 +26,11 @@ pub service AzDocs {
     fn get(id: u64) -> str
 
     @http.post(path: "/{id}/publish")
-    @plasma.authz.require(policy: WriteScope)
+    @garlic.authz.require(policy: WriteScope)
     fn publish(id: u64) -> ()
 
     @http.get(path: "/{id}/preview")
-    @plasma.authz.anonymous
+    @garlic.authz.anonymous
     fn preview(id: u64) -> str
 }
 
@@ -41,7 +41,7 @@ pub service AzPlain {
     fn a() -> str
 
     @http.put(path: "/a")
-    @plasma.authz.require(policy: WriteScope)
+    @garlic.authz.require(policy: WriteScope)
     fn put_a() -> ()
 }
 

@@ -2,12 +2,12 @@
 /// OpenTelemetry ASP.NET Core instrumentation, written to `std.Log`. Provide a `log` layer
 /// beneath it, such as `log.Stderr` for text or JSON lines, or `log.otlp.Exporter` to send spans
 /// and lines to an OpenTelemetry collector.
-namespace plasma.observe
+namespace garlic.observe
 
 /// What [[RequestLog]] records.
 pub struct RequestLogOptions {
     /// The log target, for `log.Filter` rules.
-    pub target: str = "plasma.http",
+    pub target: str = "garlic.http",
     /// The level of lines and spans for requests that didn't fail on the server. A `5xx` answer
     /// or an aborted request is logged at `Error`.
     pub level: std.log.Level = .Info,
@@ -33,7 +33,7 @@ priv const SECRET_HEADERS: [str; 4] = ["authorization", "cookie", "x-api-key", "
 /// While the handler runs, [[RequestContext]] holds the request, so [[TaggedLog]] can tag what
 /// the handler logs.
 ///
-/// Provide it last, outside every other layer, so it sees refusals from `plasma.authz.Authorize`
+/// Provide it last, outside every other layer, so it sees refusals from `garlic.authz.Authorize`
 /// and the rate limits too: those are logged with the status they answered. A streamed answer
 /// is logged when it starts. Paths are logged without their query, which can carry secrets.
 pub layer RequestLog(options: RequestLogOptions): http.Exchange needs { http.Exchange, RequestContext, std.Log, std.sys.Clock } {
@@ -90,11 +90,11 @@ pub layer RequestContext.None: RequestContext {
 /// lines from an SSE stream or a body that runs after the handler returns, pass through as
 /// they are.
 ///
-/// Provide it once per shard, next to `plasma.authz.Caller.Slot` and above the app's log sink,
+/// Provide it once per shard, next to `garlic.authz.Caller.Slot` and above the app's log sink,
 /// so the requests of one thread never mix with another's:
 ///
-///     provide { log.Stderr(config), plasma.authz.Caller.Slot, plasma.observe.TaggedLog, AppHandlers, ... } {
-///         plasma.stack.serve_api_on(listener, api)?
+///     provide { log.Stderr(config), garlic.authz.Caller.Slot, garlic.observe.TaggedLog, AppHandlers, ... } {
+///         garlic.stack.serve_api_on(listener, api)?
 ///     }
 pub layer TaggedLog: std.Log, RequestContext needs { std.Log } {
     let slot: std.sync.Mutex<Option<RequestTags>> = std.sync.Mutex.new(.None)

@@ -1,4 +1,4 @@
-namespace plasma.observe
+namespace garlic.observe
 
 @derive(http.Api)
 pub service LogTest {
@@ -151,8 +151,8 @@ test "a request continues the caller's trace, and its line has the route, status
             .header("User-Agent", "curl/8.11")
             .bearer("secret-token")
         assert logged(srv, req) == [
-            "begin info plasma.http \"GET /items/{id}\" span=1 trace=4bf92f3577b34da6a3ce929d0e0e4736 parent=00f067aa0ba902b7 http.request.method=GET url.path=/items/7 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
-            "line info plasma.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id}",
+            "begin info garlic.http \"GET /items/{id}\" span=1 trace=4bf92f3577b34da6a3ce929d0e0e4736 parent=00f067aa0ba902b7 http.request.method=GET url.path=/items/7 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
+            "line info garlic.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id}",
             "end span=1 unset http.response.status_code=200",
         ]
     }
@@ -166,15 +166,15 @@ test "server errors and head refusals are logged, and unmatched paths have no ro
         let srv: http.TestServer = http.TestServer.new()?
         let broken: Vec<str> = logged(srv, http.TestReq.get("/broken"))
         assert broken.len() == 3
-        assert broken[1].starts_with("line error plasma.http trace=00000000000000000000000000000007 \"GET /broken 503 in 0.000 ms\"")
+        assert broken[1].starts_with("line error garlic.http trace=00000000000000000000000000000007 \"GET /broken 503 in 0.000 ms\"")
         assert broken[2] == "end span=1 error http.response.status_code=503"
         // Refused before the handler: one span, one line, with the refusal's status.
         let blocked: Vec<str> = logged(srv, http.TestReq.get("/blocked"))
         assert blocked.len() == 3
-        assert blocked[0].starts_with("begin info plasma.http \"GET /blocked\" span=2")
+        assert blocked[0].starts_with("begin info garlic.http \"GET /blocked\" span=2")
         assert blocked[1].contains("\"GET /blocked 401 in 0.000 ms\"")
         let missing: Vec<str> = logged(srv, http.TestReq.get("/nowhere"))
-        assert missing[0].starts_with("begin info plasma.http \"GET\" span=3")
+        assert missing[0].starts_with("begin info garlic.http \"GET\" span=3")
         assert !missing[0].contains("http.route")
         assert missing[1].contains("\"GET /nowhere 404 in 0.000 ms\"")
     }
@@ -197,13 +197,13 @@ test "without spans, each request writes one line on the caller's trace, with it
         let srv: http.TestServer = http.TestServer.new()?
         // A refusal from the head, without a trace. First, since the simulated clock only moves on.
         assert logged(srv, http.TestReq.get("/blocked")) == [
-            "line info plasma.http trace=- \"GET /blocked 401 in 0.000 ms\" http.request.method=GET url.path=/blocked http.response.status_code=401 duration_us=0 http.route=/blocked",
+            "line info garlic.http trace=- \"GET /blocked 401 in 0.000 ms\" http.request.method=GET url.path=/blocked http.response.status_code=401 duration_us=0 http.route=/blocked",
         ]
         let req: http.TestReq = http.TestReq.get("/items/7")
             .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
             .header("User-Agent", "curl/8.11")
         assert logged(srv, req) == [
-            "line info plasma.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
+            "line info garlic.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /items/7 200 in 1.250 ms\" http.request.method=GET url.path=/items/7 http.response.status_code=200 duration_us=1250 http.route=/items/{id} http.request.header.user-agent=curl/8.11",
         ]
     }
 }
@@ -218,14 +218,14 @@ test "lines and spans a handler writes join its request, and nothing else is tag
             .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
         let records: Vec<str> = logged(srv, req)
         assert records.len() == 6
-        assert records[0].starts_with("begin info plasma.http \"GET /work/{id}\" span=1 ")
+        assert records[0].starts_with("begin info garlic.http \"GET /work/{id}\" span=1 ")
         // The handler's line takes the request's trace, then its method and route.
         assert records[1] == "line info  trace=4bf92f3577b34da6a3ce929d0e0e4736 \"working\" http.request.method=GET http.route=/work/{id} id=7"
         // Its span is a child of the request's span, not a new trace.
         assert records[2] == "begin info  \"lookup\" span=2 trace=4bf92f3577b34da6a3ce929d0e0e4736 parent=0000000000000001 "
         assert records[3] == "end span=2 unset "
         // The request's own line is as it was.
-        assert records[4] == "line info plasma.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /work/7 200 in 0.000 ms\" http.request.method=GET url.path=/work/7 http.response.status_code=200 duration_us=0 http.route=/work/{id}"
+        assert records[4] == "line info garlic.http trace=4bf92f3577b34da6a3ce929d0e0e4736 \"GET /work/7 200 in 0.000 ms\" http.request.method=GET url.path=/work/7 http.response.status_code=200 duration_us=0 http.route=/work/{id}"
         // Once the handler returns, lines pass through untouched.
         std.Log.info("idle")
         assert Captured.records() == ["line info  trace=- \"idle\" "]

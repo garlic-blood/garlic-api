@@ -2,7 +2,7 @@
 /// around chosen handlers, sees the request with its body, and may answer instead of the
 /// handler or change its answer. Rules attach filters by operation or route group, as
 /// rate-limit rules do.
-namespace plasma.harden
+namespace garlic.harden
 
 /// The app's filters, by name. One layer holds them all and dispatches on `name`.
 pub service EndpointFilters {

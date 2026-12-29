@@ -1,13 +1,13 @@
 /// [[OutputCache]], after .NET's `AddOutputCache` and `CacheOutput`: whole `GET` responses,
 /// kept in the [[HybridCache]] and answered from it without running the handler. Rules attach
-/// named policies to endpoints the way `plasma.harden.RateLimit` rules do: by the
+/// named policies to endpoints the way `garlic.harden.RateLimit` rules do: by the
 /// `@derive(http.Api)` operation, or by a route group.
 ///
 /// Entries are private to their caller unless a policy says `shared`: the key includes the
-/// `plasma.core.Principal.id()` that `plasma.authz.Authorize` put in `plasma.authz.Caller`, and a request with
+/// `garlic.core.Principal.id()` that `garlic.authz.Authorize` put in `garlic.authz.Caller`, and a request with
 /// credentials but no attached caller is never cached. So provide [[OutputCache]] before
-/// `plasma.authz.Authorize` in the `provide` list, where it sees only authorized requests.
-namespace plasma.cache
+/// `garlic.authz.Authorize` in the `provide` list, where it sees only authorized requests.
+namespace garlic.cache
 
 /// A named output-caching policy (.NET's `AddPolicy` with `Expire`, `SetVaryByQuery`,
 /// `SetVaryByHeader` and `Tag`).
@@ -35,7 +35,7 @@ pub struct OutputCachePolicy {
 
 /// The tag on every [[OutputCache]] entry: `HybridCache.remove_by_tag(OUTPUT_TAG)` empties
 /// the output cache.
-pub const OUTPUT_TAG: str = "plasma.output"
+pub const OUTPUT_TAG: str = "garlic.output"
 
 /// Attaches a policy to endpoints, or exempts an endpoint from output caching.
 @derive(Eq, Show)
@@ -86,7 +86,7 @@ priv const CREDENTIAL_HEADERS: [str; 3] = ["Authorization", "Cookie", "X-API-Key
 /// `options.max_body_bytes`. Kept answers get a strong `ETag` when they have none, and answers
 /// from the cache carry `Age`. `HEAD` requests pass through. Refuses to start on a rule naming
 /// an operation or group the API doesn't have, a streaming endpoint or an unknown policy.
-pub layer OutputCache(contract: http.ApiContract, options: OutputCacheOptions): http.Exchange needs { http.Exchange, HybridCache, plasma.authz.Caller, std.sys.Clock } fails { ConfigError } {
+pub layer OutputCache(contract: http.ApiContract, options: OutputCacheOptions): http.Exchange needs { http.Exchange, HybridCache, garlic.authz.Caller, std.sys.Clock } fails { ConfigError } {
     let plan: OutputPlan = output_plan(contract, options)?
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
@@ -210,8 +210,8 @@ priv enum Caller {
 
 /// Whose entry `req` reads under `policy`, or `.None` when it mustn't be cached because it
 /// carries credentials that no attached caller accounts for.
-priv fn caller_of(policy: OutputCachePolicy, req: http.Request) -> Option<Caller> needs { plasma.authz.Caller } {
-    if plasma.authz.Caller.find() is .Some(p) {
+priv fn caller_of(policy: OutputCachePolicy, req: http.Request) -> Option<Caller> needs { garlic.authz.Caller } {
+    if garlic.authz.Caller.find() is .Some(p) {
         return .Some(if policy.shared { Caller.Shared } else { Caller.Signed(p.id()) })
     }
     if policy.shared { return .Some(Caller.Shared) }

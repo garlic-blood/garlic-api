@@ -12,7 +12,7 @@ pub struct Todo {
     pub id: u64,
     pub title: str,
     pub tags: Vec<str> = [],
-    /// Who created it, as `plasma.core.Principal.id`: scheme, issuer and subject, so callers
+    /// Who created it, as `garlic.core.Principal.id`: scheme, issuer and subject, so callers
     /// from different schemes or issuers with the same subject never share to-dos.
     pub owner: str,
 }
@@ -27,13 +27,13 @@ pub struct TodoPage {
 
 /// A to-do to create.
 // The rules below check every request and appear in the OpenAPI document.
-@derive(std.Json, plasma.validation.Validate)
+@derive(std.Json, garlic.validation.Validate)
 pub struct NewTodo {
-    @plasma.validation.Validate(required: true, max_length: 100)
+    @garlic.validation.Validate(required: true, max_length: 100)
     pub title: str = "",
-    @plasma.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
+    @garlic.validation.Validate(max_items: 5, items_required: true, items_max_length: 20)
     pub tags: Vec<str> = [],
-    @plasma.validation.Validate(url: true)
+    @garlic.validation.Validate(url: true)
     pub link: str = "",
 }
 
@@ -46,7 +46,7 @@ pub enum TodoEvent {
 
 /// The stream of `owner`'s changes. Opening it and publishing to it go through this one
 /// function, so both use the same topic and event type.
-pub fn todo_events(owner: str) -> plasma.sse.Stream<TodoEvent> { plasma.sse.Stream { topic: "todos:$owner" } }
+pub fn todo_events(owner: str) -> garlic.sse.Stream<TodoEvent> { garlic.sse.Stream { topic: "todos:$owner" } }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct Stats {
@@ -57,8 +57,8 @@ pub struct Stats {
 @derive(Copy)
 pub struct TodosWrite {}
 
-impl plasma.authz.PolicyType for TodosWrite {
-    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
+impl garlic.authz.PolicyType for TodosWrite {
+    fn policy() -> garlic.authz.Policy { garlic.authz.Policy.named("todos.write").require_scope(["todos:write"]) }
 }
 
 /// Administration needs the `admin` role, from a person's bearer token: an API key is for
@@ -66,27 +66,27 @@ impl plasma.authz.PolicyType for TodosWrite {
 @derive(Copy)
 pub struct Admin {}
 
-impl plasma.authz.PolicyType for Admin {
-    fn policy() -> plasma.authz.Policy { plasma.authz.Policy.named("admin").require_role(["admin"]).accept_schemes(["Bearer"]) }
+impl garlic.authz.PolicyType for Admin {
+    fn policy() -> garlic.authz.Policy { garlic.authz.Policy.named("admin").require_role(["admin"]).accept_schemes(["Bearer"]) }
 }
 
 /// The API key for automation, such as a script that files to-dos, in `X-API-Key`. Its caller
 /// is `automation`, which may write to-dos. No key means no API key is accepted.
-pub fn api_keys(key: str) -> plasma.auth.ApiKeyOptions {
-    if key.is_empty() { return plasma.auth.ApiKeyOptions {} }
-    plasma.auth.ApiKeyOptions {
-        keys: [plasma.auth.ApiKey { key: key.clone(), principal: plasma.core.Principal { subject: "automation", scheme: "", scopes: ["todos:write"] } }],
+pub fn api_keys(key: str) -> garlic.auth.ApiKeyOptions {
+    if key.is_empty() { return garlic.auth.ApiKeyOptions {} }
+    garlic.auth.ApiKeyOptions {
+        keys: [garlic.auth.ApiKey { key: key.clone(), principal: garlic.core.Principal { subject: "automation", scheme: "", scopes: ["todos:write"] } }],
     }
 }
 
 /// The API. `public: true` is `.AllowAnonymous()`; every other endpoint needs a signed-in
-/// caller, and `@plasma.authz.require` adds a policy on top. Typed results are the return type
+/// caller, and `@garlic.authz.require` adds a policy on top. Typed results are the return type
 /// and the `fails` row: `get` is .NET's `Results<Ok<Todo>, NotFound>`.
-// `plasma.openapi.Schemas` adds the JSON Schemas and these doc comments to `openapi()`, and
-// `plasma.authz.Authorization` turns the attributes into `Todos.authorization()`, and
-// `plasma.validation.Validated` emits `Todos.Validated`, which checks every body before its
+// `garlic.openapi.Schemas` adds the JSON Schemas and these doc comments to `openapi()`, and
+// `garlic.authz.Authorization` turns the attributes into `Todos.authorization()`, and
+// `garlic.validation.Validated` emits `Todos.Validated`, which checks every body before its
 // handler runs.
-@derive(http.Api, plasma.openapi.Schemas, plasma.authz.Authorization, plasma.validation.Validated)
+@derive(http.Api, garlic.openapi.Schemas, garlic.authz.Authorization, garlic.validation.Validated)
 @http.Api(prefix: "/api", description: "To-dos")
 pub service Todos {
     /// Answers `ok` while the server is up.
@@ -104,31 +104,31 @@ pub service Todos {
     /// The caller's to-dos as they change: a `created` event with each new to-do and a `removed`
     /// event with each deleted one's id. Send `Last-Event-ID` to resume after a disconnect.
     @http.get(path: "/todos/events", kind: .Sse)
-    fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered }
+    fn events() -> garlic.sse.Stream<TodoEvent> fails { http.Answered }
 
     /// One of the caller's to-dos.
     @http.get(path: "/todos/{id}")
-    fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered }
+    fn get(id: u64) -> Todo fails { garlic.results.NotFound, http.Answered }
 
     /// Adds a to-do for the caller. Answers `409` when the caller already has
     /// [[MAX_TODOS_PER_CALLER]] to-dos or the store is full; delete some and try again.
     @http.post(path: "/todos", status: 201)
-    @plasma.authz.require(policy: TodosWrite)
-    fn create(input: NewTodo) -> http.With<Todo> fails { plasma.results.Conflict, http.Answered }
+    @garlic.authz.require(policy: TodosWrite)
+    fn create(input: NewTodo) -> http.With<Todo> fails { garlic.results.Conflict, http.Answered }
 
     /// Deletes one of the caller's to-dos.
     @http.delete(path: "/todos/{id}")
-    @plasma.authz.require(policy: TodosWrite)
-    fn remove(id: u64) -> () fails { plasma.results.NotFound, http.Answered }
+    @garlic.authz.require(policy: TodosWrite)
+    fn remove(id: u64) -> () fails { garlic.results.NotFound, http.Answered }
 
     /// How many to-dos there are, across every caller.
     @http.get(path: "/admin/stats")
-    @plasma.authz.require(policy: Admin)
+    @garlic.authz.require(policy: Admin)
     fn stats() -> Stats
 
     /// Request durations and the server's other metrics, as Prometheus text.
     @http.get(path: "/admin/metrics")
-    @plasma.authz.require(policy: Admin)
+    @garlic.authz.require(policy: Admin)
     fn metrics() -> http.Response
 }
 
@@ -136,12 +136,12 @@ pub service Todos {
 /// every other route is in both. A request names its version in the URL (`/api/v2/...`), an
 /// `api-version` header, an `?api-version=` query or `Accept: application/json; v=2`, or gets
 /// version 1.
-pub fn versions() -> plasma.versioning.VersioningOptions {
+pub fn versions() -> garlic.versioning.VersioningOptions {
     let all: http.ApiContract = Todos.Http.contract()
-    plasma.versioning.VersioningOptions {
+    garlic.versioning.VersioningOptions {
         versions: [
-            plasma.versioning.Version.of("1", all).without(["list_v2"]),
-            plasma.versioning.Version.of("2", all).without(["list"]),
+            garlic.versioning.Version.of("1", all).without(["list_v2"]),
+            garlic.versioning.Version.of("2", all).without(["list"]),
         ],
         default: "1",
         // The media type reader is opt-in.
@@ -151,15 +151,15 @@ pub fn versions() -> plasma.versioning.VersioningOptions {
 
 /// The OpenAPI document of API version `api` (`"1"` or `"2"`) in OpenAPI `version`: its routes,
 /// schemas, and the security each route requires under [[authorization]].
-pub fn openapi(api: str, version: plasma.openapi.Version) -> str fails { plasma.openapi.DocumentError } {
-    let v: plasma.versioning.Version = plasma.versioning.Version { name: api.clone() }
+pub fn openapi(api: str, version: garlic.openapi.Version) -> str fails { garlic.openapi.DocumentError } {
+    let v: garlic.versioning.Version = garlic.versioning.Version { name: api.clone() }
     for known in versions().versions {
         if known.name == api { v = known.clone() }
     }
-    plasma.versioning.document(Todos.Http.contract(), v, [Todos.schemas()], plasma.openapi.Options {
+    garlic.versioning.document(Todos.Http.contract(), v, [Todos.schemas()], garlic.openapi.Options {
         version: version,
-        info: plasma.openapi.Info { title: "To-dos" },
-        security: [("Bearer", plasma.openapi.SecurityScheme.Bearer {}), ("ApiKey", plasma.openapi.SecurityScheme.ApiKey {})],
+        info: garlic.openapi.Info { title: "To-dos" },
+        security: [("Bearer", garlic.openapi.SecurityScheme.Bearer {}), ("ApiKey", garlic.openapi.SecurityScheme.ApiKey {})],
         authorization: .Some(authorization()),
         types: [("NewTodo", NewTodo.json_schema())],
     })?
@@ -167,12 +167,12 @@ pub fn openapi(api: str, version: plasma.openapi.Version) -> str fails { plasma.
 
 /// The authorization rules, from the attributes on [[Todos]]: writing needs [[TodosWrite]] and
 /// the statistics need [[Admin]]. Reading falls back to "any signed-in caller".
-pub fn authorization() -> plasma.authz.AuthorizationOptions { Todos.authorization() }
+pub fn authorization() -> garlic.authz.AuthorizationOptions { Todos.authorization() }
 
 /// The proxies allowed to say who the client is. The server listens on loopback, so only a
 /// proxy on the same host reaches it.
-pub fn forwarding() -> plasma.harden.ForwardedOptions {
-    plasma.harden.ForwardedOptions { trusted_proxies: ["127.0.0.1", "::1"] }
+pub fn forwarding() -> garlic.harden.ForwardedOptions {
+    garlic.harden.ForwardedOptions { trusted_proxies: ["127.0.0.1", "::1"] }
 }
 
 /// The hosts the API answers for. Refusing others also stops DNS rebinding from a browser.
@@ -180,49 +180,49 @@ pub fn allowed_hosts() -> Vec<str> { ["localhost", "127.0.0.1", "[::1]"] }
 
 /// Each client may make 100 requests a minute. Creating and deleting to-dos costs a caller
 /// one of 20 a minute on top, wherever they connect from. Health checks are free.
-pub fn rate_limits() -> plasma.harden.RateLimitOptions {
-    plasma.harden.RateLimitOptions {
+pub fn rate_limits() -> garlic.harden.RateLimitOptions {
+    garlic.harden.RateLimitOptions {
         policies: [
-            plasma.harden.RateLimitPolicy { name: "per-client", permits: 100, window_ms: 60_000 },
-            plasma.harden.RateLimitPolicy { name: "writes", permits: 20, window_ms: 60_000, partition: .Principal },
+            garlic.harden.RateLimitPolicy { name: "per-client", permits: 100, window_ms: 60_000 },
+            garlic.harden.RateLimitPolicy { name: "writes", permits: 20, window_ms: 60_000, partition: .Principal },
         ],
-        rules: [plasma.harden.limit("create", "writes"), plasma.harden.limit("remove", "writes"), plasma.harden.no_limit("health")],
+        rules: [garlic.harden.limit("create", "writes"), garlic.harden.limit("remove", "writes"), garlic.harden.no_limit("health")],
         global: "per-client",
     }
 }
 
 /// Each caller's list is answered from the output cache for up to a minute, and dropped as soon
 /// as they create or delete a to-do.
-pub fn output_cache() -> plasma.cache.OutputCacheOptions {
-    plasma.cache.OutputCacheOptions {
-        policies: [plasma.cache.OutputCachePolicy { name: "mine", duration_ms: 60_000, caller_tags: ["todos"] }],
-        rules: [plasma.cache.cache_output("list", "mine")],
+pub fn output_cache() -> garlic.cache.OutputCacheOptions {
+    garlic.cache.OutputCacheOptions {
+        policies: [garlic.cache.OutputCachePolicy { name: "mine", duration_ms: 60_000, caller_tags: ["todos"] }],
+        rules: [garlic.cache.cache_output("list", "mine")],
     }
 }
 
 /// To-dos belong to one caller and change, so browsers may keep them but must check back each
-/// time: with the `ETag` from `plasma.cache.ConditionalRequests`, an unchanged answer costs a
+/// time: with the `ETag` from `garlic.cache.ConditionalRequests`, an unchanged answer costs a
 /// `304` without a body.
-pub fn response_caching() -> Vec<plasma.cache.ResponseCacheRule> {
-    [plasma.cache.response_cache_group("/api/todos", "private, no-cache")]
+pub fn response_caching() -> Vec<garlic.cache.ResponseCacheRule> {
+    [garlic.cache.response_cache_group("/api/todos", "private, no-cache")]
 }
 
 /// The HybridCache behind the output cache: 64 MiB in memory.
-pub fn hybrid_cache() -> plasma.cache.HybridCacheOptions { plasma.cache.HybridCacheOptions {} }
+pub fn hybrid_cache() -> garlic.cache.HybridCacheOptions { garlic.cache.HybridCacheOptions {} }
 
 /// Readiness: degraded once the store is full, since creating to-dos then fails with `409`
 /// while reads still work. Degraded still answers `200`, so a load balancer keeps sending
 /// traffic.
-pub layer TodoChecks: plasma.health.HealthChecks needs { TodoStore } {
-    fn check() -> Vec<plasma.health.CheckResult> {
-        if TodoStore.count() >= MAX_TODOS { return [plasma.health.degraded("store", "full: new to-dos are refused")] }
-        [plasma.health.healthy("store")]
+pub layer TodoChecks: garlic.health.HealthChecks needs { TodoStore } {
+    fn check() -> Vec<garlic.health.CheckResult> {
+        if TodoStore.count() >= MAX_TODOS { return [garlic.health.degraded("store", "full: new to-dos are refused")] }
+        [garlic.health.healthy("store")]
     }
 }
 
 /// Every request has 10 seconds, and a health check 1.
-pub fn timeouts() -> plasma.harden.TimeoutOptions {
-    plasma.harden.TimeoutOptions { default_ms: 10_000, rules: [plasma.harden.timeout("health", 1_000)] }
+pub fn timeouts() -> garlic.harden.TimeoutOptions {
+    garlic.harden.TimeoutOptions { default_ms: 10_000, rules: [garlic.harden.timeout("health", 1_000)] }
 }
 
 /// Where to-dos live.
@@ -307,62 +307,62 @@ pub layer TodoStore.Memory: TodoStore {
 
 /// The handlers. Each one that needs the caller takes it as `me`. Writes drop what the cache
 /// keeps for the caller: their list, tagged `todos:` and their id by [[output_cache]].
-pub layer TodosLive: Todos needs { TodoStore, plasma.auth.CurrentUser, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog } {
+pub layer TodosLive: Todos needs { TodoStore, garlic.auth.CurrentUser, garlic.cache.HybridCache, garlic.observe.HttpMetrics, garlic.sse.EventLog } {
     fn health() -> str { "ok" }
 
-    fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered } { todo_events(plasma.auth.CurrentUser.get()?.id()) }
+    fn events() -> garlic.sse.Stream<TodoEvent> fails { http.Answered } { todo_events(garlic.auth.CurrentUser.get()?.id()) }
 
-    fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(plasma.auth.CurrentUser.get()?.id()) }
+    fn list() -> Vec<Todo> fails { http.Answered } { TodoStore.list(garlic.auth.CurrentUser.get()?.id()) }
 
     fn list_v2() -> TodoPage fails { http.Answered } {
-        let items: Vec<Todo> = TodoStore.list(plasma.auth.CurrentUser.get()?.id())
+        let items: Vec<Todo> = TodoStore.list(garlic.auth.CurrentUser.get()?.id())
         let total: u64 = items.len()
         TodoPage { items, total }
     }
 
-    fn get(id: u64) -> Todo fails { plasma.results.NotFound, http.Answered } {
-        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
+    fn get(id: u64) -> Todo fails { garlic.results.NotFound, http.Answered } {
+        let me: garlic.core.Principal = garlic.auth.CurrentUser.get()?
         // The store is in memory, so a cache in front of it would only add work.
-        let .Some(t) = TodoStore.find(id) else { fail plasma.results.NotFound {} }
-        if t.owner != me.id() { fail plasma.results.NotFound {} }
+        let .Some(t) = TodoStore.find(id) else { fail garlic.results.NotFound {} }
+        if t.owner != me.id() { fail garlic.results.NotFound {} }
         t
     }
 
-    fn create(input: NewTodo) -> http.With<Todo> fails { plasma.results.Conflict, http.Answered } {
+    fn create(input: NewTodo) -> http.With<Todo> fails { garlic.results.Conflict, http.Answered } {
         // `input` already passed its rules: [[TodosApp]] provides `Todos.Validated` in front.
-        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
-        let .Some(todo) = TodoStore.add(me.id(), input.title.trim(), input.tags) else { fail plasma.results.Conflict {} }
-        plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
+        let me: garlic.core.Principal = garlic.auth.CurrentUser.get()?
+        let .Some(todo) = TodoStore.add(me.id(), input.title.trim(), input.tags) else { fail garlic.results.Conflict {} }
+        garlic.cache.HybridCache.remove_by_tag("todos:${me.id()}")
         let _ = todo_events(me.id()).publish(TodoEvent.Created { todo: todo.clone() }, "created")
         http.With.created(todo.clone()).with_header("Location", "/api/todos/${todo.id}")
     }
 
-    fn remove(id: u64) -> () fails { plasma.results.NotFound, http.Answered } {
-        let me: plasma.core.Principal = plasma.auth.CurrentUser.get()?
-        let .Some(t) = TodoStore.find(id) else { fail plasma.results.NotFound {} }
-        if t.owner != me.id() { fail plasma.results.NotFound {} }
+    fn remove(id: u64) -> () fails { garlic.results.NotFound, http.Answered } {
+        let me: garlic.core.Principal = garlic.auth.CurrentUser.get()?
+        let .Some(t) = TodoStore.find(id) else { fail garlic.results.NotFound {} }
+        if t.owner != me.id() { fail garlic.results.NotFound {} }
         let _ = TodoStore.remove(id)
-        plasma.cache.HybridCache.remove_by_tag("todos:${me.id()}")
+        garlic.cache.HybridCache.remove_by_tag("todos:${me.id()}")
         let _ = todo_events(me.id()).publish(TodoEvent.Removed { id }, "removed")
     }
 
     fn stats() -> Stats { Stats { todos: TodoStore.count() } }
 
-    fn metrics() -> http.Response { plasma.observe.metrics_response() }
+    fn metrics() -> http.Response { garlic.observe.metrics_response() }
 }
 
 /// Serves [[Todos]] with the caller in scope: each request gets its own [[TodosLive]] with
-/// `plasma.auth.CurrentUser` set to the caller `plasma.authz.Authorize` already authenticated,
+/// `garlic.auth.CurrentUser` set to the caller `garlic.authz.Authorize` already authenticated,
 /// the way Effect's security middleware `provides: CurrentUser`, and with `Todos.Validated` in
 /// front of it, so every body is validated before its handler runs. The store outlives requests
 /// because it's provided outside.
-pub layer TodosApp: http.App needs { TodoStore, plasma.authz.Caller, plasma.validation.Messages, plasma.cache.HybridCache, plasma.observe.HttpMetrics, plasma.sse.EventLog } {
+pub layer TodosApp: http.App needs { TodoStore, garlic.authz.Caller, garlic.validation.Messages, garlic.cache.HybridCache, garlic.observe.HttpMetrics, garlic.sse.EventLog } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let _ = Todos.Http.Routes.register(mut b, 0)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let caller: Option<plasma.core.Principal> = plasma.authz.Caller.find()
-        provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Validated, Todos.Http.App } { http.App.handle(mut req) }
+        let caller: Option<garlic.core.Principal> = garlic.authz.Caller.find()
+        provide { garlic.auth.CurrentUser.Of(caller), TodosLive, Todos.Validated, Todos.Http.App } { http.App.handle(mut req) }
     }
 }

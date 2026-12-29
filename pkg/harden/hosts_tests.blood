@@ -1,4 +1,4 @@
-namespace plasma.harden
+namespace garlic.harden
 
 priv fn allowed_hosts() -> Vec<str> { ["API.example.com", "*.example.org", "[::1]"] }
 
@@ -106,7 +106,7 @@ test "the documented order: host check, then redirect, then CORS around rate lim
     let origins: http.CorsConfig = http.CorsConfig { allow_origins: ["https://app.example.com"] }
     let hosts: Vec<str> = allowed_hosts()
     provide {
-        std.sys.Clock.Fixed, plasma.auth.Authenticator.None,
+        std.sys.Clock.Fixed, garlic.auth.Authenticator.None,
         Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
         EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp,
         RateLimitStore.Memory(limits), RateLimit(EdgeTest.Http.contract(), limits), Cors(origins),

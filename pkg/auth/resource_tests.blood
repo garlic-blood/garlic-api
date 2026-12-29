@@ -1,4 +1,4 @@
-namespace plasma.auth
+namespace garlic.auth
 
 test "protected resource metadata lives under the resource path" {
     let pr: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp", authorization_servers: ["https://auth.example.com"], scopes_supported: ["read", "write"] }

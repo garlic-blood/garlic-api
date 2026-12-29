@@ -6,16 +6,16 @@
 /// a value of that type, so an event of the wrong type doesn't compile:
 ///
 ///     @http.get(path: "/todos/events", kind: .Sse)
-///     fn events() -> plasma.sse.Stream<TodoEvent> fails { http.Answered }
+///     fn events() -> garlic.sse.Stream<TodoEvent> fails { http.Answered }
 ///
 ///     todo_events(owner).publish(TodoEvent.Created { id }, "created")
 ///
 /// Events go through an [[EventLog]], which every thread of a server shares. Each event gets the
 /// next id of its stream, so a client that reconnects with `Last-Event-ID` gets what it missed,
 /// as long as the log still keeps it. Each stream starts with a `retry` field, telling clients how
-/// long to wait before they reconnect. `plasma.openapi` describes a stream's events with OpenAPI
+/// long to wait before they reconnect. `garlic.openapi` describes a stream's events with OpenAPI
 /// 3.2's `itemSchema`.
-namespace plasma.sse
+namespace garlic.sse
 
 /// A stream of `T` events, named by `topic`. Return it from a `kind: .Sse` operation to open the
 /// stream, and call [[Stream.publish]] on one with the same topic to send it an event. Give it a
@@ -169,7 +169,7 @@ priv const FLIGHT_TAG: u64 = 0x5353_4500_0000_0000
 /// operation's handler answers `200` with a [[Stream]], the client gets `text/event-stream` and
 /// every event published to that stream from then on. A `Last-Event-ID` header resumes after
 /// that event. Other answers, such as a `401` or `404`, go out as they are. Provide it outside the
-/// app's handlers and inside `plasma.authz.Authorize`, so streams are authorized like any route.
+/// app's handlers and inside `garlic.authz.Authorize`, so streams are authorized like any route.
 ///
 /// A stream sends what it has, then waits for the server's next turn, so serve with
 /// `http.ServeOptions.tick_ms` set to how soon an event must reach clients, such as
